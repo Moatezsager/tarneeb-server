@@ -19,13 +19,14 @@ test('ordinary tricks stay quiet and disconnected humans are never impersonated'
   r.players.push({index:1,uid:'away',status:'disconnected'});react(r,s,2000);assert.equal(r.chat.length,0);
   react(r,{...s,round:1},3000);assert.equal(r.chat.length,0);
 });
-test('failed king receives a comic blast and bot successes can receive applause',()=>{
-  const r=room(),s={...state(),phase:'round_end',king:0,last_trick:[0,1,2,3],results:[{player:0,change:-5}]};
-  react(r,s,1000);assert.equal(r.chat[0].text,'💥 0');
-  const fresh=room();react(fresh,{...s,results:[{player:1,change:2}]},1000);assert.equal(fresh.chat[0].text,'👏');
-  assert.equal(fresh.chat[0].bot,true);
+test('react while the table is visible, before the final trick and results',()=>{
+  const s={...state(),tricks:10,king:0,last_trick:[0,1,2,3],bids:[4,2,2,2],taken:[0,2,4,4]};
+  const r=room();react(r,s,1000);assert.equal(r.chat[0].text,'💥 0');
+  const fresh=room();react(fresh,{...s,king:1},1000);assert.equal(fresh.chat[0].text,'👏');
+  for(const end of [{tricks:12},{phase:'round_end'},{phase:'finished'}]){
+    const quiet=room();react(quiet,{...s,...end},1000);assert.deepEqual(quiet.chat,[]);
+  }
 });
-
 
 test('old bot reactions expire from replies while human chat remains',()=>{
   const {reply}=require('../service'),r=room();

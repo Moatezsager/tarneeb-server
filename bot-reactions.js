@@ -2,6 +2,7 @@
 
 // Public outcomes only; one shared room budget prevents a chorus of bot taunts.
 function react(room,state,now){
+  if(state.phase!=='playing'||state.tricks>=12)return;
   const previous=room.botReaction||{},sameRound=previous.round===state.round;
   if(now-(previous.at??-Infinity)<45000||(sameRound&&previous.count>=2))return;
   const bots=(room.botSeats||[]).filter(seat=>!room.players.some(p=>p.index===seat));
@@ -12,10 +13,11 @@ function react(room,state,now){
     sender=ace;target=queen;text=`🥊 ${target}`;
   }else if(state.round>1&&state.bids[state.lead]===0&&state.taken[state.lead]===1){
     target=state.lead;sender=bots.find(seat=>seat!==target)??-1;text='😏';
-  }else if(state.phase==='round_end'){
-    const failed=state.results?.find(r=>r.player===state.king&&r.change<0);
-    if(failed){target=failed.player;sender=bots.find(seat=>seat!==target)??-1;text=`💥 ${target}`;}
-    else if(bots.includes(state.lead)&&state.results?.some(r=>r.player===state.lead&&r.change>0)){sender=state.lead;text='👏';}
+  }else if(state.round>1&&state.lead!==state.king&&state.bids[state.king]>0&&
+    state.taken[state.king]+13-state.tricks===state.bids[state.king]-1){
+    target=state.king;sender=bots.find(seat=>seat!==target)??-1;text=`💥 ${target}`;
+  }else if(state.round>1&&bots.includes(state.lead)&&state.bids[state.lead]>=2&&state.taken[state.lead]===state.bids[state.lead]){
+    sender=state.lead;text='👏';
   }
   if(sender<0||target===sender)return;
   if(target>=0&&previous.target===target&&now-(previous.targetAt??-Infinity)<90000)return;
