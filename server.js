@@ -28,6 +28,6 @@ server.listen(Number(process.env.PORT||10000),'0.0.0.0',()=>{
   maintenance.request();
 });
 for(const signal of ['SIGTERM','SIGINT'])process.once(signal,()=>{
-  clearInterval(cleanup);server.close(async()=>{await db.terminate();process.exit(0);});
+  clearInterval(cleanup);notifications.close();server.close(async()=>{await db.terminate();process.exit(0);});
   setTimeout(()=>process.exit(1),15000).unref();
 });

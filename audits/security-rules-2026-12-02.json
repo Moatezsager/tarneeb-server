@@ -1,0 +1,18 @@
+{
+  "score": 5,
+  "summary": "No findings in the reviewed local Firestore rule set under the tested server-owned-write architecture. This score applies only to these rules and emulator checks, not to the whole application or the deployed rules.",
+  "findings": [],
+  "checks": {
+    "create_update_bypass": "All client writes are denied, including updates and deletes. Server transaction validation remains independently required.",
+    "authority": "Reads use authenticated UID and server-owned membership/sender/recipient fields; clients cannot change those fields.",
+    "business_logic": "Own profile and current room member reads work. Outsiders, removed members, legacy rooms and private collections are denied.",
+    "storage_abuse": "Client creates and updates are denied; server chat/profile size and rate limits are covered by the integration suite.",
+    "type_safety": "No client-written document types are accepted by these rules. Malformed or absent membership fields fail closed.",
+    "identity_vs_fields": "Ownership and participant checks constrain reads; there are no field-only client update grants."
+  },
+  "validation": "88/88 server tests passed with local Firestore/Auth emulators, including extended membership revocation and enumeration-denial checks.",
+  "limitations": [
+    "Live Firestore rules were not downloaded or deployed.",
+    "Not a full penetration test or audit of production IAM and administrator accounts."
+  ]
+}

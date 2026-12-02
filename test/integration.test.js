@@ -139,6 +139,13 @@ test('deployed-rule candidate denies direct mutations, private state and legacy 
   }
   const own=await fetch(`${base}/users/guest`,{headers:{Authorization:`Bearer ${jwt('guest')}`}});assert.equal(own.status,200);
   const noAuth=await fetch(`${base}/users/guest`);assert.equal(noAuth.status,403);
+  await db.doc('rooms/rules-membership').set({protocolVersion:3,memberUids:['guest']});
+  const read=(uid,path)=>fetch(`${base}/${path}`,{headers:{Authorization:`Bearer ${jwt(uid)}`}});
+  assert.equal((await read('guest','rooms/rules-membership')).status,200);
+  assert.equal((await read('host','rooms/rules-membership')).status,403);
+  await db.doc('rooms/rules-membership').update({memberUids:['host']});
+  assert.equal((await read('guest','rooms/rules-membership')).status,403,'removed member must lose read access');
+  for(const path of ['users','rooms','unlisted/document'])assert.equal((await read('guest',path)).status,403,path);
 });
 
  test('explicit bot seats are host-only, idempotent and replaced by joining humans',{skip:!enabled},async()=>{

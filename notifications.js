@@ -6,6 +6,7 @@ function createNotifications() {
   const inboxes = new Map();
   const waiting = new Map();
   let sequence = 0;
+  let closed = false;
 
   function snapshot(uid, cursor) {
     const prefix = epoch + ':';
@@ -16,6 +17,7 @@ function createNotifications() {
   }
 
   function publish(uid, event) {
+    if (closed) return;
     const inbox = inboxes.get(uid) || [];
     inboxes.delete(uid);
     if (inboxes.size >= 512) inboxes.delete(inboxes.keys().next().value);
@@ -25,6 +27,7 @@ function createNotifications() {
 
   function wait(uid, cursor, signal) {
     const current = snapshot(uid, cursor);
+    if (closed) return {...current, retry: 8};
     if (!cursor || current.reset || current.events.length || signal.aborted) return current;
     const previous = waiting.get(uid);
     if (previous || waiting.size >= 128) return {...current, retry: 8};
@@ -33,7 +36,7 @@ function createNotifications() {
         clearTimeout(timer);
         signal.removeEventListener('abort', finish);
         waiting.delete(uid);
-        resolve(snapshot(uid, cursor));
+        resolve({...snapshot(uid, cursor), ...(closed ? {retry: 8} : {})});
       };
       const timer = setTimeout(finish, 22000);
       waiting.set(uid, {finish});
@@ -41,7 +44,13 @@ function createNotifications() {
     });
   }
 
-  return {publish, wait};
+  function close() {
+    closed = true;
+    for (const pending of waiting.values()) pending.finish();
+    inboxes.clear();
+  }
+
+  return {publish, wait, close};
 }
 
 module.exports = {createNotifications};
