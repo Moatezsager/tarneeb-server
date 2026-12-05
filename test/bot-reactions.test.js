@@ -41,3 +41,10 @@ test('two occupied bot seats exchange contextual chat within the round budget',(
   react(r,s,1000);assert.equal(r.chat[0].seat,2);assert.match(r.chat[0].text,/B/);
   react(r,{...s,tricks:6,lead:2},47000);assert.equal(r.chat[1].seat,1);assert.match(r.chat[1].text,/ردّيتها/);
 });
+
+test('call out a ruff only when a side suit was actually led',()=>{
+  const s={...state(),tricks:2,last_trick:[22,4,35,44]};
+  const cut=room(),heartLead=room();
+  react(cut,s,1000,22);react(heartLead,s,1000,4);
+  assert.match(cut.chat[0].text,/قصّة/);assert.doesNotMatch(heartLead.chat[0].text,/قصّة/);
+});

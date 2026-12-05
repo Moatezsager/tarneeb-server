@@ -76,7 +76,10 @@ function advance(state,room,now){
     engine.nextRound(state);state.swap_preview={};gate(state,'reveal',4500,now);return true;
   }
   if(now<state.turnDueAt)return false;
-  if(state.phase==='collecting'){engine.collect(state);botReact(room,state,now);}
+  if(state.phase==='collecting'){
+    const ledCard=state.trick[state.lead];
+    engine.collect(state);botReact(room,state,now,ledCard);
+  }
   else {const a=engine.ai(state,state.current),before=[...state.exposed],p=state.current;engine.act(state,p,a.action,a.value);if(a.action==='swap'){state.swap_preview={king:p,target:a.value,before};gate(state,'swap_result',3200,now);return true;}}
   nextDeadline(state,room,now);return true;
 }

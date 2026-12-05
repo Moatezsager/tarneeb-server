@@ -1,7 +1,7 @@
 'use strict';
 
 // Public outcomes only; one shared room budget prevents a chorus of bot taunts.
-function react(room,state,now){
+function react(room,state,now,ledCard=-1){
   if(state.phase!=='playing'||state.tricks>=12)return;
   const previous=room.botReaction||{},sameRound=previous.round===state.round;
   if(now-(previous.at??-Infinity)<45000||(sameRound&&previous.count>=2))return;
@@ -20,7 +20,10 @@ function react(room,state,now){
     sender=state.lead;text='👏';
   }else if(bots.includes(state.lead)&&state.tricks>=2&&state.tricks%4===2){
     sender=bots.find(seat=>seat!==state.lead)??-1;target=state.lead;
-    text=previous.sender===target&&sameRound?'ردّيتها يا '+state.names[target]+'!':'لمّة حلوة يا '+state.names[target]+'!';
+    const wonByRuff=ledCard>=13&&trick[target]>=0&&trick[target]<13;
+    if(previous.sender===target&&sameRound)text='ردّيتها يا '+state.names[target]+'!';
+    else if(wonByRuff)text='قصّة حلوة يا '+state.names[target]+'!';
+    else text='لمّة حلوة يا '+state.names[target]+'!';
   }
   if(sender<0||target===sender)return;
   if(target>=0&&previous.target===target&&now-(previous.targetAt??-Infinity)<90000)return;

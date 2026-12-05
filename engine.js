@@ -203,6 +203,9 @@ function playValue(s,p,card,winner,leader,hand,info){
   }
   if(winner<0){
     const masters=info.outstanding.filter(c=>suit(c)===suit(card)&&beats(c,card)).length;
+    // Lead a singleton loser to prepare a later ruff while the contract still needs tricks.
+    if(needsTricks&&hearts>0&&remaining>=3&&suit(card)!==0&&rank(card)<=8&&
+      hand.filter(c=>suit(c)===suit(card)).length===1&&masters>0)value+=12;
     if(masters===0&&card!==ACE)value+=needsTricks?14*survival:0;
     if(suit(card)===0&&hearts<=2&&masters>0)value-=12;
     if(s.round>1&&suit(card)===0&&hearts>=3&&hand.includes(ACE)&&queenLive&&card!==ACE&&!nil)value+=24;
