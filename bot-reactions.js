@@ -18,10 +18,13 @@ function react(room,state,now){
     target=state.king;sender=bots.find(seat=>seat!==target)??-1;text=`💥 ${target}`;
   }else if(state.round>1&&bots.includes(state.lead)&&state.bids[state.lead]>=2&&state.taken[state.lead]===state.bids[state.lead]){
     sender=state.lead;text='👏';
+  }else if(bots.includes(state.lead)&&state.tricks>=2&&state.tricks%4===2){
+    sender=bots.find(seat=>seat!==state.lead)??-1;target=state.lead;
+    text=previous.sender===target&&sameRound?'ردّيتها يا '+state.names[target]+'!':'لمّة حلوة يا '+state.names[target]+'!';
   }
   if(sender<0||target===sender)return;
   if(target>=0&&previous.target===target&&now-(previous.targetAt??-Infinity)<90000)return;
-  room.botReaction={round:state.round,count:(sameRound?previous.count:0)+1,at:now,
+  room.botReaction={sender,round:state.round,count:(sameRound?previous.count:0)+1,at:now,
     target:target>=0?target:(previous.target??-1),targetAt:target>=0?now:(previous.targetAt??0)};
   room.chat=[...(room.chat||[]),{id:`bot-${state.round}-${state.tricks}`,uid:`bot:${sender}`,
     bot:true,seat:sender,name:state.names[sender],text,at:now,round:state.round,phase:state.phase}].slice(-12);

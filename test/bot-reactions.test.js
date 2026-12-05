@@ -35,3 +35,9 @@ test('old bot reactions expire from replies while human chat remains',()=>{
   assert.equal(reply(r,null,'human',11000).room.chat.length,2);
   assert.equal(reply(r,null,'human',11001).room.chat.length,1);
 });
+
+test('two occupied bot seats exchange contextual chat within the round budget',()=>{
+  const r=room(),s={...state(),last_trick:[1,2,3,4],tricks:2};
+  react(r,s,1000);assert.equal(r.chat[0].seat,2);assert.match(r.chat[0].text,/B/);
+  react(r,{...s,tricks:6,lead:2},47000);assert.equal(r.chat[1].seat,1);assert.match(r.chat[1].text,/ردّيتها/);
+});

@@ -167,3 +167,16 @@ test('private view contains only its hand; presentation ending changes the wire 
   const v=reply(r,s,'alice',1000).view;assert(!('hands'in v));assert.deepEqual(v.hand,s.hands[0]);assert.deepEqual(v.legal,[]);
   const revision=s.revision;assert.equal(advance(s,r,4499),false);assert(advance(s,r,4500));assert.equal(s.revision,revision+1);assert.equal(s.presentation,'');
 });
+
+test('redealing leaves one complete pack, advances the dealer once and preserves scores',()=>{
+  const s=e.start(['a','b','c','d'],31);s.scores=[1,2,3,4];
+  for(let i=0;i<300;i++){
+    const {dealer,round}=s;e.nextRound(s);
+    assert.equal(s.round,round+1);assert.equal(s.dealer,(dealer+1)%4);
+    assert.deepEqual(s.scores,[1,2,3,4]);assert.equal(new Set(s.hands.flat()).size,52);
+    for(const h of s.hands){
+      assert.equal(h.length,13);
+      if(h.includes(10))assert.ok(h.some(c=>c!==10&&c<13));
+    }
+  }
+});

@@ -17,9 +17,16 @@ function start(names, target, difficulty=1) {
 function nextRound(s) {
   s.round++; s.dealer=(s.dealer+1)%4; s.current=(s.dealer+1)%4; s.lead=s.current;
   Object.assign(s,{hands:[[],[],[],[]],bids:[-1,-1,-1,-1],taken:[0,0,0,0],trick:[-1,-1,-1,-1],last_trick:[-1,-1,-1,-1],last_winner:-1,played:[],exposed:[-1,-1,-1,-1],broken:false,tricks:0,trap:[-1,-1],round_start_scores:[...s.scores],results:[]});
+  delete s.redeal_seat;
   const deck=Array.from({length:52},(_,i)=>i);
-  for(let i=51;i>0;i--){const j=randomInt(i+1);[deck[i],deck[j]]=[deck[j],deck[i]];}
-  deck.forEach((c,i)=>s.hands[(s.dealer+1+i)%4].push(c));
+  for(;;){
+    for(let i=51;i>0;i--){const j=randomInt(i+1);[deck[i],deck[j]]=[deck[j],deck[i]];}
+    for(const hand of s.hands)hand.length=0;
+    deck.forEach((c,i)=>s.hands[(s.dealer+1+i)%4].push(c));
+    const seat=s.hands.findIndex(hand=>hand.includes(QUEEN)&&hand.every(c=>c===QUEEN||suit(c)!==0));
+    if(seat<0)break;
+    s.redeal_seat=seat;
+  }
   s.hands.forEach((h,p)=>{sortHand(h);s.exposed[p]=h[randomInt(13)];});
   s.phase=s.round===1?'playing':'swapping'; s.king=selectKing(s.scores,s.dealer);
   if(s.phase==='swapping') s.current=s.king;
