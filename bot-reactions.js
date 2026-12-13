@@ -8,21 +8,28 @@ function react(room,state,now,ledCard=-1){
   const bots=(room.botSeats||[]).filter(seat=>!room.players.some(p=>p.index===seat));
   if(!bots.length)return;
   const trick=state.last_trick||[],ace=trick.indexOf(12),queen=trick.indexOf(10);
+  const human=room.players.some(p=>p.index===state.lead&&p.status!=='disconnected');
+  const ruff=ledCard>=13&&trick[state.lead]>=0&&trick[state.lead]<13;
+  const failedLeader=state.scores?.findIndex((score,i)=>score===Math.max(...state.scores)&&i!==state.lead&&
+    state.bids[i]>0&&state.taken[i]+13-state.tricks===state.bids[i]-1)??-1;
   let sender=-1,target=-1,text='';
   if(state.round>1&&ace>=0&&queen>=0&&bots.includes(ace)){
     sender=ace;target=queen;text=`🥊 ${target}`;
   }else if(state.round>1&&state.bids[state.lead]===0&&state.taken[state.lead]===1){
     target=state.lead;sender=bots.find(seat=>seat!==target)??-1;text='😏';
-  }else if(state.round>1&&state.lead!==state.king&&state.bids[state.king]>0&&
-    state.taken[state.king]+13-state.tricks===state.bids[state.king]-1){
-    target=state.king;sender=bots.find(seat=>seat!==target)??-1;text=`💥 ${target}`;
+  }else if(state.round>1&&failedLeader>=0){
+    target=failedLeader;sender=bots.find(seat=>seat!==target)??-1;text=`💥 ${target}`;
+  }else if(human&&(ruff||state.taken[state.lead]===state.bids[state.lead]||state.tricks%3===0)){
+    target=state.lead;sender=bots[(state.tricks+state.round)%bots.length];
+    const praise=ruff?'قصّة حلوة':state.taken[target]===state.bids[target]?'وفّيت طلبك':'لمّة حلوة';
+    text=praise+' يا '+state.names[target]+'!';
   }else if(state.round>1&&bots.includes(state.lead)&&state.bids[state.lead]>=2&&state.taken[state.lead]===state.bids[state.lead]){
     sender=state.lead;text='👏';
   }else if(bots.includes(state.lead)&&state.tricks>=2&&state.tricks%4===2){
     sender=bots.find(seat=>seat!==state.lead)??-1;target=state.lead;
-    const wonByRuff=ledCard>=13&&trick[target]>=0&&trick[target]<13;
+
     if(previous.sender===target&&sameRound)text='ردّيتها يا '+state.names[target]+'!';
-    else if(wonByRuff)text='قصّة حلوة يا '+state.names[target]+'!';
+    else if(ruff)text='قصّة حلوة يا '+state.names[target]+'!';
     else text='لمّة حلوة يا '+state.names[target]+'!';
   }
   if(sender<0||target===sender)return;

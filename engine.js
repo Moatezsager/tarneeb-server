@@ -173,7 +173,7 @@ function trickValue(s,p,seat,leader){
   if(need<=0||need>remaining)return seat===p?2:0;
   if(bid>=11&&need===1)return seat===p?500:-500;
   if(seat===p)return 30+60*need/remaining+(need===1?30:0);
-  return -(need===1?35:8)-(bid>=7?20:0)-(targeted?(seat===s.king?s.bot_policy.kingPressure:s.bot_policy.leaderPressure):0);
+  return -(need===1?35:8)-(bid>=7?20:0)-(targeted?(s.bot_policy.kingPressure+(need===1?60:0)):0);
 }
 function playValue(s,p,card,winner,leader,hand,info){
   const wins=winner<0||beats(card,s.trick[winner]);
@@ -265,7 +265,7 @@ function ai(state,p){
   }
   const hand=s.hands[p],cards=legal(s,p),winner=trickWinner(s);
   const highest=Math.max(...s.scores);
-  const target=[0,1,2,3].filter(seat=>seat!==p&&((s.scores[seat]===highest&&highest>s.scores[p])||(s.round>1&&seat===s.king)));
+  const target=s.scores.every(score=>score===highest)?[]:[0,1,2,3].filter(seat=>seat!==p&&s.scores[seat]===highest);
   const info=publicKnowledge(s,p);
   let best=cards[0],bestValue=-Infinity;
   for(const card of cards){
