@@ -218,6 +218,12 @@ function playValue(s,p,card,winner,leader,hand,info){
       (queenOwner>=0&&s.trick[queenOwner]<0&&info.counts[queenOwner]===1));
     value+=s.trick.includes(QUEEN)||forced?(nil?120:260):remaining<=Math.max(2,s.bids[p]-s.taken[p])?0:-55;
   }
+  // Once every leader has played and lost, reserve the ace for their possible Q/K.
+  if(card===ACE&&winner>=0&&suit(lead)===0&&hearts>1&&leader.length&&
+    !leader.includes(winner)&&leader.every(seat=>s.trick[seat]>=0)&&
+    !s.trick.includes(QUEEN)&&remaining>Math.max(1,s.bids[p]-s.taken[p])&&
+    info.outstanding.some(c=>(c===QUEEN||c===ACE-1)&&
+      (s.exposed.indexOf(c)<0||leader.includes(s.exposed.indexOf(c)))))value-=145;
   if(s.round>1&&card===QUEEN){
     if(s.trick.includes(ACE))value-=300;
     else if(s.played.includes(ACE)||hand.includes(ACE)){
