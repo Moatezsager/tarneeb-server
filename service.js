@@ -57,7 +57,14 @@ const blockedIds=p=>(Array.isArray(p?.blocked)?p.blocked:[]).map(b=>typeof b==='
 const hasBlocked=(p,other)=>blockedIds(p).includes(other);
 // joinable/full count humans only: a waiting room filled with bots still
 // accepts a human who replaces a bot seat, exactly as joinRoom allows.
-function publicRoom(r){const {secret,gameState,chatCooldown,chat,botReaction,memberUids,kickedUids,rematchVotes,rematchUntil,...data}=r;const humans=(r.players||[]).length;return {...data,full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
+function publicRoom(r){const {secret,gameState,chatCooldown,chat,botReaction,memberUids,kickedUids,rematchVotes,rematchUntil,...data}=r;const humans=(r.players||[]).length;return {...data,pace:r.pace==='fast'?'fast':'normal',full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
+// Room pace (batch 4): optional createRoom field, protocol 3 unchanged.
+// Rooms created before it (and old clients) have no pace and stay normal.
+// Fast shortens presentation/bot/collect waits most and the human turn to
+// 15s, still generous on a slow connection; polling and writes are unchanged.
+const PACE={normal:{human:25,bot:1.6,swapBot:3,collect:2200,reveal:4500,swapResult:3200,roundEnd:15000},
+  fast:{human:15,bot:0.9,swapBot:1.8,collect:1400,reveal:3000,swapResult:2200,roundEnd:10000}};
+const paceOf=r=>r?.pace==='fast'?PACE.fast:PACE.normal;
 const scryptAsync=promisify(scrypt);
 async function passwordHash(password,salt){return (await scryptAsync(password,salt,32)).toString('hex');}
 function gate(state,kind,ms,now){state.presentation=kind;state.presentationUntil=now+ms;state.turnDueAt=now+ms;}
@@ -74,9 +81,10 @@ function readySeats(state,room){
   });
 }
 function nextDeadline(state,room,now){
+  const pace=paceOf(room);
   const human=room.players.some(p=>p.index===state.current&&p.status==='connected');
-  state.turn_seconds=human?25:state.phase==='swapping'?3:1.6;
-  state.turnDueAt=now+(state.phase==='collecting'?2200:state.phase==='round_end'?15000:state.turn_seconds*1000);
+  state.turn_seconds=human?pace.human:state.phase==='swapping'?pace.swapBot:pace.bot;
+  state.turnDueAt=now+(state.phase==='collecting'?pace.collect:state.phase==='round_end'?pace.roundEnd:state.turn_seconds*1000);
 }
 // Rematch: a finished room stays for REMATCH_MS while remaining humans vote.
 // All remaining humans voting yes starts immediately; at the deadline silent
@@ -95,7 +103,7 @@ function startRematch(r,secret,state,now){
   r.botSeats=[0,1,2,3].filter(i=>!r.players.some(p=>p.index===i));
   shuffleSeats(r);
   const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i)?.name||['سالم','عمر','خالد','علي'][i]);
-  const next=engine.start(names,r.target,r.difficulty);next.swap_preview={};gate(next,'reveal',4500,now);
+  const next=engine.start(names,r.target,r.difficulty);next.swap_preview={};gate(next,'reveal',paceOf(r).reveal,now);
   r.status='playing';r.chat=[];r.chatCooldown={};delete r.rematchVotes;delete r.rematchUntil;
   return next;
 }
@@ -118,7 +126,7 @@ function advance(state,room,now){
       if(now<state.turnDueAt&&!ready)return changed;
       const base=ready&&now<state.turnDueAt?now:state.turnDueAt;
       delete state.readyUids;
-      engine.nextRound(state);state.swap_preview={};gate(state,'reveal',4500,base);return true;
+      engine.nextRound(state);state.swap_preview={};gate(state,'reveal',paceOf(room).reveal,base);return true;
     }
     if(now<state.turnDueAt)return changed;
     const due=state.turnDueAt;
@@ -131,7 +139,7 @@ function advance(state,room,now){
     }
     const a=engine.ai(state,state.current),before=[...state.exposed],p=state.current;
     engine.act(state,p,a.action,a.value);
-    if(a.action==='swap'){state.swap_preview={king:p,target:a.value,before};gate(state,'swap_result',3200,due);return true;}
+    if(a.action==='swap'){state.swap_preview={king:p,target:a.value,before};gate(state,'swap_result',paceOf(room).swapResult,due);return true;}
     nextDeadline(state,room,due);changed=true;
   }
   return changed;
@@ -458,7 +466,7 @@ function createService(db, clock=Date.now, notifications, options={}){
       keys(d,[]);const a=await tx.get(ref(`activeRooms/${uid}`));if(!a.exists)return {roomId:''};const r=await tx.get(ref(`rooms/${a.data().roomId}`));return {roomId:r.exists&&r.data().protocolVersion===VERSION&&r.data().memberUids.includes(uid)&&r.data().expiresAt.toMillis()>now?r.id:''};
     }
     if(op==='createRoom'){
-      keys(d,['mode','target','difficulty','isPublic','password']);if(d.mode!=='FFA'||![31,61,101].includes(d.target)||![0,1,2].includes(d.difficulty)||typeof d.isPublic!=='boolean')fail('invalid-argument','إعدادات غرفة غير صالحة');const password=str(d.password??'',0,64);
+      keys(d,['mode','target','difficulty','isPublic','password','pace']);if(d.mode!=='FFA'||![31,61,101].includes(d.target)||![0,1,2].includes(d.difficulty)||typeof d.isPublic!=='boolean'||(d.pace!==undefined&&!['normal','fast'].includes(d.pace)))fail('invalid-argument','إعدادات غرفة غير صالحة');const password=str(d.password??'',0,64);
       if(password&&password.length<4)fail('invalid-argument','كلمة مرور الغرفة 4 أحرف على الأقل');
       const me=await profile(tx,uid),active=await tx.get(ref(`activeRooms/${uid}`));if(!completeProfile(me))fail('failed-precondition','أكمل ملف اللاعب أولًا');
       let finishedOld=null;
@@ -467,7 +475,7 @@ function createService(db, clock=Date.now, notifications, options={}){
       const collision=await tx.getAll(ref(`rooms/${roomId}`),ref(`roomResults/${roomId}`));
       if(collision.some(doc=>doc.exists))fail('aborted','أعد إنشاء الغرفة');
       if(finishedOld)await detachFinished(tx,uid,finishedOld,now);
-      const r={_id:roomId,protocolVersion:VERSION,code,hostId:uid,hostName:me.name,status:'waiting',isPublic:d.isPublic,locked:!!password,mode:d.mode,target:d.target,difficulty:d.difficulty,players:[player(me,0)],botSeats:[],memberUids:[uid],revision:0,createdAt:stamp(now),updatedAt:stamp(now),expiresAt:stamp(now+6*HOUR)};
+      const r={_id:roomId,protocolVersion:VERSION,code,hostId:uid,hostName:me.name,status:'waiting',isPublic:d.isPublic,locked:!!password,mode:d.mode,target:d.target,difficulty:d.difficulty,pace:d.pace??'normal',players:[player(me,0)],botSeats:[],memberUids:[uid],revision:0,createdAt:stamp(now),updatedAt:stamp(now),expiresAt:stamp(now+6*HOUR)};
       const salt=prepared?.salt||randomBytes(16).toString('hex');
       const secret={salt,passwordHash:password?(prepared?.passwordHash||await passwordHash(password,salt)):'',presence:{[uid]:now}};
       notePresence(roomId,uid,now);
@@ -673,11 +681,11 @@ function createService(db, clock=Date.now, notifications, options={}){
         if(uid!==r.hostId)fail('permission-denied','المضيف فقط يبدأ المباراة');if(r.status!=='waiting')fail('failed-precondition','بدأت المباراة بالفعل');
         if([0,1,2,3].some(i=>!r.players.some(p=>p.index===i)&&!(r.botSeats||[]).includes(i)))fail('failed-precondition','انتظر اكتمال اللاعبين أو استكمل المقاعد ببوتات أولًا');
         shuffleSeats(r);
-        const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i)?.name||['سالم','عمر','خالد','علي'][i]);state=engine.start(names,r.target,r.difficulty);state.swap_preview={};gate(state,'reveal',4500,now);r.status='playing';changed=true;
+        const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i)?.name||['سالم','عمر','خالد','علي'][i]);state=engine.start(names,r.target,r.difficulty);state.swap_preview={};gate(state,'reveal',paceOf(r).reveal,now);r.status='playing';changed=true;
       }else if(op==='move'){
         if(!state||r.status!=='playing'||state.presentation||!Number.isInteger(d.expectedRevision)||d.expectedRevision!==state.revision||now>=state.turnDueAt)fail('failed-precondition','تغيّر الدور؛ انتظر تحديث الطاولة');
         const p=r.players.find(p=>p.uid===uid).index,before=[...state.exposed];if(!engine.act(state,p,d.action,d.value))fail('invalid-argument','هذه الحركة غير مسموحة في دورك');
-        if(d.action==='swap'){state.swap_preview={king:p,target:d.value,before};gate(state,'swap_result',3200,now);}else nextDeadline(state,r,now);changed=true;
+        if(d.action==='swap'){state.swap_preview={king:p,target:d.value,before};gate(state,'swap_result',paceOf(r).swapResult,now);}else nextDeadline(state,r,now);changed=true;
       }else if(op==='readyRound'||op==='nextRound'){
         if(!state||r.status!=='playing'||state.winner>=0)fail('failed-precondition','انتهت المباراة');
         if(state.phase!=='round_end'||(op==='readyRound'&&d.round!==state.round))return reply(r,state,uid,now);
@@ -804,4 +812,4 @@ async function removeExpired(db,ref,cutoff){
     return true;
   });
 }
-module.exports={createService,VERSION,ONLINE_MS,presenceView,advance,reply,removeExpired,publicRoom};
+module.exports={createService,VERSION,ONLINE_MS,presenceView,advance,reply,removeExpired,publicRoom,PACE,paceOf};

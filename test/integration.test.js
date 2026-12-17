@@ -647,3 +647,23 @@ test('emulator: self deletion detaches rooms and friends, deletes Auth, spares t
   assert.equal(started.room.status,'playing');
   await call('b3-peer','leave',{roomId:match.room._id});
 });
+
+test('emulator: fast pace room is stored, listed and reveals faster; legacy rooms stay normal',{skip:!enabled},async()=>{
+  for(const uid of ['b4-host','b4-guest'])await eprofile(uid);
+  const fast=await call('b4-host','createRoom',{mode:'FFA',target:31,difficulty:0,isPublic:true,password:'',pace:'fast'});
+  assert.equal(fast.room.pace,'fast');assert.equal(fast.room.difficulty,0);
+  const listed=await call('b4-guest','listRooms');
+  const item=listed.items.find(r=>r._id===fast.room._id);
+  assert.equal(item.pace,'fast','pace visible to joiners in the room list');
+  assert.equal(item.difficulty,0,'difficulty visible to joiners in the room list');
+  await call('b4-host','fillBots',{roomId:fast.room._id});
+  const started=await call('b4-host','start',{roomId:fast.room._id});
+  assert.equal(started.view.presentation,'reveal');
+  assert.ok(started.view.presentation_remaining<=3.01,'fast reveal is 3s, got '+started.view.presentation_remaining);
+  await call('b4-host','leave',{roomId:fast.room._id});
+  // Old client: no pace field at all.
+  const legacy=await call('b4-guest','createRoom',{mode:'FFA',target:31,difficulty:1,isPublic:true,password:''});
+  assert.equal(legacy.room.pace,'normal');
+  await call('b4-guest','leave',{roomId:legacy.room._id});
+  await reject(call('b4-guest','createRoom',{mode:'FFA',target:31,difficulty:1,isPublic:true,password:'',pace:'turbo'}),'invalid-argument');
+});

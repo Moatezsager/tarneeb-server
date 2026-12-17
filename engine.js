@@ -163,7 +163,7 @@ function bidEstimate(hand,difficulty){
     }
     if(type!==0&&cards.length===0&&hearts>=3)estimate+=0.4;
   }
-  return estimate+Math.max(0,hearts-3)*0.6+(difficulty===2?0.2:difficulty===0?-0.4:0);
+  return estimate+Math.max(0,hearts-3)*0.6+(difficulty===2?0.2:difficulty===0?-0.9:0);
 }
 function trickValue(s,p,seat,leader){
   const targeted=leader.includes(seat);
@@ -258,7 +258,7 @@ function ai(state,p){
     for(let step=1;step<4;step++){
       const seat=(p+step)%4;
       if(seat===p||s.exposed[seat]<0)continue;
-      const estimate=swapValue(s.exposed[seat]);
+      const estimate=swapValue(s.exposed[seat])+(s.difficulty===0?randomInt(40)-20:0);
       if(estimate>value){best=seat;value=estimate;}
     }
     return {action:'swap',value:best};
@@ -275,7 +275,7 @@ function ai(state,p){
   const info=publicKnowledge(s,p);
   let best=cards[0],bestValue=-Infinity;
   for(const card of cards){
-    const value=playValue(s,p,card,winner,target,hand,info)+(s.difficulty===0?randomInt(8):0);
+    const value=playValue(s,p,card,winner,target,hand,info)+(s.difficulty===0?randomInt(24):0);
     if(value>bestValue){best=card;bestValue=value;}
   }
   return {action:'play',value:best};
