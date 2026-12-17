@@ -134,7 +134,7 @@ test('cleanup rechecks expiry after a concurrent renewal',{skip:!enabled},async(
 test('deployed-rule candidate denies direct mutations, private state and legacy rooms',{skip:!enabled},async()=>{
   const base=`http://${process.env.FIRESTORE_EMULATOR_HOST}/v1/projects/demo-tarneeb-secure/databases/(default)/documents`;
   await db.doc('rooms/legacy').set({hostId:'host',password:'fixture',memberUids:['guest'],gameState:{secret:'fixture'}});
-  for(const [uid,path,method] of [['guest','wallets/guest','PATCH'],['guest','wallets/host','GET'],['guest','rooms/legacy','GET'],['guest','users/host','GET'],['guest','roomSecrets/anything','GET'],['guest','operations/anything','GET'],['guest','searchIds/anything','PATCH'],['guest','users/guest','PATCH'],['guest','rooms/new','PATCH'],['guest','users/host/friends/guest','PATCH'],['guest','friendRequests/forged','PATCH'],['guest','roomInvites/forged','PATCH'],['guest','rooms/legacy','DELETE']]){
+  for(const [uid,path,method] of [['guest','wallets/guest','PATCH'],['guest','wallets/host','GET'],['guest','rooms/legacy','GET'],['guest','users/host','GET'],['guest','roomSecrets/anything','GET'],['guest','operations/anything','GET'],['guest','reports/anything','GET'],['guest','reportLimits/guest','GET'],['guest','reports/forged','PATCH'],['guest','searchIds/anything','PATCH'],['guest','users/guest','PATCH'],['guest','rooms/new','PATCH'],['guest','users/host/friends/guest','PATCH'],['guest','friendRequests/forged','PATCH'],['guest','roomInvites/forged','PATCH'],['guest','rooms/legacy','DELETE']]){
     const res=await fetch(`${base}/${path}`,{method,headers:{Authorization:`Bearer ${jwt(uid)}`,'Content-Type':'application/json'},body:method==='PATCH'?JSON.stringify({fields:{uid:{stringValue:'guest'}}}):undefined});assert.equal(res.status,403,`${method} ${path}`);
   }
   const own=await fetch(`${base}/users/guest`,{headers:{Authorization:`Bearer ${jwt('guest')}`}});assert.equal(own.status,200);
@@ -321,7 +321,8 @@ test('room chat is member-only, bounded, idempotent and independent of game turn
   await reject(call('chatHost','chat',{roomId,text:'forged context',round:99}),'invalid-argument');
   assert.equal(responses[0].room.chat[1].name,'chatHost');assert(!('chatCooldown' in responses[0].room));
   await reject(call('chatHost','chat',{roomId,text:'too soon'}),'resource-exhausted');
-  for(let i=0;i<13;i++){now+=3100;await call('chatHost','chat',{roomId,text:`message ${i}`});}
+  // 5.1s spacing stays under the 6-per-30s flood limit (batch 7).
+  for(let i=0;i<13;i++){now+=5100;await call('chatHost','chat',{roomId,text:`message ${i}`});}
   const secretAfter=await db.doc(`roomSecrets/${roomId}`).get();
   assert(secretBefore.updateTime.isEqual(secretAfter.updateTime),'chat must never write game state');
   const room=(await db.doc(`rooms/${roomId}`).get()).data();assert.equal(room.chat.length,12);
@@ -698,4 +699,42 @@ test('emulator: concurrent quick match presses fill one room, fifth overflows, d
     const active=await call(uid,'activeRoom');
     if(active.roomId)await call(uid,'leave',{roomId:active.roomId});
   }
+});
+
+test('emulator: report, member block, masked chat and rematch chat hold under real transactions',{skip:!enabled},async()=>{
+  for(const uid of ['b7-host','b7-member','b7-seeker'])await eprofile(uid);
+  const created=await call('b7-host','createRoom',{mode:'FFA',target:61,difficulty:1,isPublic:true,password:''});
+  const roomId=created.room._id;
+  await call('b7-member','joinRoom',{code:created.room.code,password:''});
+  await call('b7-member','block',{toUid:'b7-seeker'});
+  await reject(call('b7-seeker','joinRoom',{code:created.room.code,password:''}),'permission-denied');
+  const matched=await call('b7-seeker','quickMatch',{});
+  assert.notEqual(matched.room._id,roomId,'quick match never seats seeker with a member who blocked them');
+  assert(!matched.room.players.some(p=>p.uid==='b7-member'));
+  const active=await call('b7-seeker','activeRoom');
+  if(active.roomId)await call('b7-seeker','leave',{roomId:active.roomId});
+  // Report: stored once, deduplicated, reviewable and resolvable by admin.
+  assert.deepEqual(await call('b7-seeker','report',{toUid:'b7-member',reason:'abuse',note:'شتم متكرر'}),{reported:true});
+  assert.deepEqual(await call('b7-seeker','report',{toUid:'b7-member',reason:'abuse'}),{reported:true});
+  const stored=await db.collection('reports').where('fromUid','==','b7-seeker').get();
+  assert.equal(stored.size,1,'duplicate report is not stored twice');
+  const admin=createAdmin(db,getAuth(app),new Set(['b7-admin']));
+  const listed=await admin('b7-admin','reports',{cursor:''});
+  const item=listed.items.find(r=>r.fromUid==='b7-seeker');
+  assert(item&&item.toUid==='b7-member'&&item.status==='open');
+  assert.deepEqual(await admin('b7-admin','resolveReport',{reportId:item.id,status:'closed'}),{status:'closed'});
+  assert.equal((await db.doc(`reports/${item.id}`).get()).data().status,'closed');
+  // Masked chat during play and during the rematch window; closed after.
+  await call('b7-host','fillBots',{roomId});
+  await call('b7-host','start',{roomId});
+  const masked=await call('b7-host','chat',{roomId,text:'يا كلب'});
+  assert.equal(masked.room.chat.at(-1).text,'يا ***');
+  await efinish(roomId,'b7-host');
+  now+=3100;
+  const rematchMsg=await call('b7-member','chat',{roomId,text:'نعيد المباراة؟'});
+  assert.equal(rematchMsg.room.chat.at(-1).text,'نعيد المباراة؟');
+  now+=121000;
+  await reject(call('b7-member','chat',{roomId,text:'متأخر'}),'failed-precondition');
+  await call('b7-host','leave',{roomId}).catch(()=>{});
+  await call('b7-member','leave',{roomId}).catch(()=>{});
 });

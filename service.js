@@ -9,6 +9,7 @@ const {completeProfile,validateProfileEdit}=require('./profile');
 const {removeMember,removeRoom}=require('./room-lifecycle');
 const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS}=require('./account-data');
 const {queueDeletion}=require('./account-deletion');
+const {maskProfanity,containsProfanity}=require('./profanity');
 const VERSION=3, HOUR=3600000, REMATCH_MS=120000, QUICK_START_MS=12000;
 // The hub sends a presence heartbeat every 3 minutes; the previous 150s window
 // showed a seated player as offline for 30s between beats. Keep a margin.
@@ -295,6 +296,12 @@ function createService(db, clock=Date.now, notifications, options={}){
       let name=d.initialize&&old.name?old.name:str(d.name??old.name??'لاعب',1,64);
       const country=d.initialize&&old.country?old.country:(d.country??old.country??'LY'),gender=d.initialize&&old.gender?old.gender:(d.gender??old.gender??'other'),avatar=d.initialize&&old.avatar?old.avatar:(d.avatar??old.avatar??'avatar_1');
       if(typeof country!=='string'||!/^[A-Z]{2}$/.test(country)||!['male','female','other'].includes(gender))fail('invalid-argument','الدولة أو الجنس غير صالح');str(avatar,1,512);name=str(name,1,64);
+      // Names are persistent public identity (and the room listing shows
+      // the host's name; there is no separate room name), so a profane
+      // name is rejected outright, unlike chat which is masked. Only a
+      // changed name is judged: an unchanged legacy name or an unrelated
+      // profile edit is never blocked by the filter.
+      if(name!==old.name&&containsProfanity(name))fail('invalid-argument','اختر اسمًا آخر؛ هذا الاسم يحتوي ألفاظًا غير مناسبة');
       let searchId=typeof old.searchId==='string'&&/^[A-Z0-9-]{3,32}$/.test(old.searchId)?old.searchId:`${country}-${randomBytes(5).toString('hex').toUpperCase()}`;
       let reservation=await tx.get(ref(`searchIds/${searchId}`));
       if(old.searchId===searchId&&!reservation.exists){const dup=await tx.get(db.collection('users').where('searchId','==',searchId).limit(2));if(dup.docs.some(x=>x.id!==uid))searchId=`${country}-${randomBytes(5).toString('hex').toUpperCase()}`;}
@@ -469,6 +476,43 @@ function createService(db, clock=Date.now, notifications, options={}){
       if(!Array.isArray(me.contacts))tx.delete(ref(`users/${uid}/friends/${d.toUid}`));
       return {status:'blocked'};
     }
+    if(op==='report'){
+      // Player report for admin review only: the reported player is never
+      // notified, nothing is punished automatically, and the reply is the
+      // same whether the report was stored or deduplicated, so the op
+      // cannot be used to probe anyone. Bots have no profile document, so
+      // the existence check also refuses bot/self/ghost targets.
+      keys(d,['toUid','reason','note']);
+      if(!id(d.toUid)||d.toUid===uid)fail('invalid-argument','اختر لاعبًا آخر للإبلاغ عنه');
+      if(!['abuse','cheating','spam','other'].includes(d.reason))fail('invalid-argument','اختر سبب البلاغ');
+      let note='';
+      if(d.note!==undefined){
+        if(typeof d.note!=='string'||d.note.length>200)fail('invalid-argument','ملاحظة قصيرة حتى 200 حرف');
+        note=d.note.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/gu,' ').replace(/\s+/g,' ').trim();
+      }
+      const me=await profile(tx,uid);
+      const target=(await tx.get(ref(`users/${d.toUid}`))).data();
+      if(!target||target.deleting||target.uid!==d.toUid)fail('not-found','اللاعب غير موجود');
+      // One small limiter document per reporter instead of a reports
+      // query: no composite index, exact counts, and reports stay rare.
+      // Same reporter/target/reason within 24h is silently deduplicated;
+      // at most 10 stored reports per UTC day per reporter.
+      const limitRef=ref(`reportLimits/${uid}`);
+      const limit=(await tx.get(limitRef)).data()||{};
+      const recent=Object.fromEntries(Object.entries(limit.recent||{}).filter(([,at])=>now-at<24*HOUR));
+      const key=`${d.toUid}:${d.reason}`;
+      if(recent[key])return {reported:true};
+      const day=new Date(now).toISOString().slice(0,10);
+      const count=limit.day===day?(limit.count||0):0;
+      if(count>=10)fail('resource-exhausted','وصلت حد البلاغات اليومي؛ حاول غدًا');
+      recent[key]=now;
+      tx.set(limitRef,{day,count:count+1,recent,expiresAt:stamp(now+48*HOUR)});
+      tx.create(ref(`reports/${randomBytes(12).toString('hex')}`),{
+        fromUid:uid,fromName:me.name,toUid:d.toUid,toName:target.name||'لاعب',
+        reason:d.reason,note,status:'open',createdAt:stamp(now),
+        expiresAt:stamp(now+180*24*HOUR)});
+      return {reported:true};
+    }
     if(op==='listRooms'){
       keys(d,['cursor']);let q=db.collection('rooms').where('protocolVersion','==',VERSION).where('status','==','waiting').where('isPublic','==',true).orderBy('__name__');if(d.cursor){if(!id(d.cursor))fail('invalid-argument','صفحة غير صالحة');q=q.startAfter(d.cursor);}const rooms=await tx.get(q.limit(20));return {items:rooms.docs.filter(x=>x.data().expiresAt.toMillis()>now).map(x=>publicRoom(x.data())),cursor:rooms.size===20?rooms.docs.at(-1).id:''};
     }
@@ -517,19 +561,23 @@ function createService(db, clock=Date.now, notifications, options={}){
         }
       }
       // Bounded scan, same page size as listRooms: at most 20 room reads
-      // plus one host profile and one secret for the chosen room.
+      // plus member profiles for examined candidates (below) and one
+      // secret for the chosen room.
       const page=await tx.get(db.collection('rooms').where('protocolVersion','==',VERSION).where('status','==','waiting').where('isPublic','==',true).orderBy('__name__').limit(20));
       const candidates=page.docs.map(doc=>doc.data()).filter(r=>
         r.expiresAt.toMillis()>now&&!r.locked&&r.players.length>=1&&r.players.length<4&&
         (r.pace??'normal')===pace&&(r.difficulty??1)===difficulty&&(r.target??61)===target&&
         !(r.kickedUids||[]).includes(uid)&&!r.memberUids.some(member=>hasBlocked(me,member)))
         .sort((a,b)=>(b.quickMatch===true)-(a.quickMatch===true)||b.players.length-a.players.length||a.createdAt.toMillis()-b.createdAt.toMillis());
-      for(const r of candidates){
-        // Same block rule as joinRoom: the host's list costs one read.
-        if(r.hostId&&r.hostId!==uid){
-          const host=(await tx.get(ref(`users/${r.hostId}`))).data();
-          if(host&&hasBlocked(host,uid))continue;
-        }
+      // Block rule: no seated member may have blocked the seeker (the
+      // seeker's own list already filtered candidates for free above).
+      // Member profiles cost 1-3 reads per examined candidate, so at most
+      // six candidates are examined; if all six are blocked the seeker
+      // gets a fresh quick room instead of a fuller one. Worst case is
+      // bounded: 20-room scan + 18 member profiles + 1 secret.
+      for(const r of candidates.slice(0,6)){
+        const members=await tx.getAll(...r.memberUids.map(member=>ref(`users/${member}`)));
+        if(members.some(doc=>doc.exists&&hasBlocked(doc.data(),uid)))continue;
         const secretDoc=await tx.get(ref(`roomSecrets/${r._id}`));
         if(!secretDoc.exists)continue;
         const secret=secretDoc.data();
@@ -584,15 +632,17 @@ function createService(db, clock=Date.now, notifications, options={}){
       if(!r.memberUids.includes(uid)){
         if((r.kickedUids||[]).includes(uid))fail('permission-denied','طردك المضيف من هذه الغرفة');
         if(!completeProfile(me))fail('failed-precondition','أكمل ملف اللاعب أولًا');
-        // A blocked player cannot enter the blocker's room. The joiner's own
-        // list rides on the profile already read; the host's list costs one
-        // extra read, only on a non-member join (rare next to polls).
+        // A blocked player cannot enter a room with any member who
+        // blocked them, not only the host (same rule for public join and
+        // accepted invites). The joiner's own list rides on the profile
+        // already read; seated members cost at most 3 profile reads in
+        // one getAll, only on a non-member join to a joinable room.
+        // Blocking someone mid-match never kicks or breaks the match:
+        // this check only gates entry.
         if(r.memberUids.some(member=>hasBlocked(me,member)))fail('permission-denied','لا يمكنك دخول هذه الغرفة');
-        if(r.hostId&&r.hostId!==uid){
-          const host=(await tx.get(ref(`users/${r.hostId}`))).data();
-          if(host&&hasBlocked(host,uid))fail('permission-denied','لا يمكنك دخول هذه الغرفة');
-        }
         if(r.status!=='waiting'||r.players.length>=4)fail('failed-precondition','الغرفة ممتلئة أو بدأت المباراة');
+        const members=await tx.getAll(...r.memberUids.map(member=>ref(`users/${member}`)));
+        if(members.some(doc=>doc.exists&&hasBlocked(doc.data(),uid)))fail('permission-denied','لا يمكنك دخول هذه الغرفة');
         if(!invitation&&secret.passwordHash){
           // Per-room cooldown after repeated failures, in memory; members
           // rejoining and invited friends never reach this check.
@@ -620,16 +670,29 @@ function createService(db, clock=Date.now, notifications, options={}){
       secret.presence[uid]=now;notePresence(roomId,uid,now);await saveRoom(tx,r,secret,state,now);tx.set(ref(`activeRooms/${uid}`),{roomId});if(invitation)tx.delete(ref(`roomInvites/${d.inviteId}`));return reply(r,state,uid,now);
     }
     if(op==='chat'){
-      keys(d,['roomId','text']);const text=str(d.text,1,160);
-      if(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(text))fail('invalid-argument','اكتب رسالة قصيرة في سطر واحد');
+      keys(d,['roomId','text']);const raw=str(d.text,1,160);
+      if(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(raw))fail('invalid-argument','اكتب رسالة قصيرة في سطر واحد');
+      // Profanity is masked with stars, not rejected (see profanity.js):
+      // everyone, including the sender, sees the same masked text.
+      // Personal mute stays client-local and needs no server state: the
+      // muted player's messages are already visible to every member, so
+      // hiding them is a display choice that leaks nothing either way.
+      const text=maskProfanity(raw);
       const [r,secret,state]=await roomData(tx,d.roomId);
       notePresence(d.roomId,uid,now);
       const sender=r.players.find(p=>p.uid===uid);
       if(!sender||!r.memberUids.includes(uid))fail('permission-denied','الدردشة لأعضاء الغرفة فقط');
-      if(r.status==='finished')fail('failed-precondition','انتهت الغرفة');
-      const cooldown=r.chatCooldown||{};
-      if(now-(cooldown[uid]??0)<3000)fail('resource-exhausted','انتظر ثلاث ثوانٍ بين الرسائل');
-      r.chatCooldown=Object.fromEntries(r.memberUids.map(member=>[member,member===uid?now:(cooldown[member]||0)]));
+      // Chat stays open during the rematch vote window so the table can
+      // talk while deciding; a finished room past that window is closed.
+      if(r.status==='finished'&&now>=(r.rematchUntil||0))fail('failed-precondition','انتهت الغرفة');
+      // Flood limit: 3s between messages plus at most 6 per rolling 30s.
+      // Timestamps ride in chatCooldown (stripped from every room view);
+      // legacy numeric entries normalize to a one-item list.
+      const recent=value=>(Array.isArray(value)?value:[value||0]).filter(at=>at&&now-at<30000);
+      const cooldown=r.chatCooldown||{},times=recent(cooldown[uid]);
+      if(times.length&&now-times.at(-1)<3000)fail('resource-exhausted','انتظر ثلاث ثوانٍ بين الرسائل');
+      if(times.length>=6)fail('resource-exhausted','رسائل كثيرة؛ انتظر قليلًا');
+      r.chatCooldown=Object.fromEntries(r.memberUids.map(member=>[member,member===uid?[...times,now]:recent(cooldown[member])]));
       r.chat=[...(r.chat||[]),{id:randomBytes(12).toString('hex'),uid,name:sender.name,text,at:now,round:state?.round||0,phase:state?.phase||'waiting'}].slice(-12);
       r.revision++;r.updatedAt=stamp(now);
       // Chat shares the existing poll response and never rewrites cards or turn deadlines.
@@ -822,7 +885,7 @@ function createService(db, clock=Date.now, notifications, options={}){
     const op=str(input.op,1,32),d=input.payload??{},mutation=!readOps.has(op);if(mutation&&(!id(input.requestId)||input.requestId.length<16))fail('invalid-argument','معرّف عملية مطلوب');
     if(mutation)stats.mutations++;
     // Limit attempts, including failed passwords, separately from the operation transaction.
-    const now=clock(),sensitive=['joinRoom','createRoom','quickMatch','invite','requestFriend','deleteAccount'].includes(op),window=Math.floor(now/60000);
+    const now=clock(),sensitive=['joinRoom','createRoom','quickMatch','invite','requestFriend','deleteAccount','report'].includes(op),window=Math.floor(now/60000);
     // One Render instance: throttle in memory instead of billing a Firestore write per poll.
     if(rateLimits.size>=10000)for(const [key,value] of rateLimits)if(value.window!==window)rateLimits.delete(key);
     if(!rateLimits.has(uid)&&rateLimits.size>=10000)fail('resource-exhausted','الخادم مشغول؛ حاول لاحقًا');

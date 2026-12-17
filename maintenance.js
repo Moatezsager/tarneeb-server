@@ -14,7 +14,7 @@ const ABANDONED_PLAYING_MS = 20*60000;
 const EXPIRY_INTERVAL_MS = 15*60000;
 // No rateLimits collection: rate limiting is in process memory (service.js)
 // and nothing writes that collection, so sweeping it only burned reads.
-const EXPIRING = ['rooms','roomSecrets','roomResults','operations','friendRequests','roomInvites','accountDeletions'];
+const EXPIRING = ['rooms','roomSecrets','roomResults','operations','friendRequests','roomInvites','accountDeletions','reports','reportLimits'];
 // Audit rows are the only collection without expiresAt. Keep 180 days by default;
 // set AUDIT_RETENTION_DAYS=0 to retain them forever, or a smaller number to trim more.
 const rawAuditDays = Number(process.env.AUDIT_RETENTION_DAYS);

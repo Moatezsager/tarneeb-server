@@ -98,7 +98,7 @@ async function processDeletion(db, auth, job, invalidateRoom) {
     }
     await batch.commit();
   }
-  for (const collection of ['friendRequests','roomInvites']) {
+  for (const collection of ['friendRequests','roomInvites','reports']) {
     for (const field of ['fromUid','toUid']) await deleteMatching(db,db.collection(collection).where(field,'==',uid));
   }
   for (const collection of ['searchIds','operations']) await deleteMatching(db,db.collection(collection).where('uid','==',uid));
@@ -107,7 +107,7 @@ async function processDeletion(db, auth, job, invalidateRoom) {
 
   const finishedAt = Timestamp.now();
   const batch = db.batch();
-  for (const collection of ['wallets','rankedStats','activeRooms']) batch.delete(db.doc(`${collection}/${uid}`));
+  for (const collection of ['wallets','rankedStats','activeRooms','reportLimits']) batch.delete(db.doc(`${collection}/${uid}`));
   batch.set(job, {state:'completed', finishedAt, expiresAt:Timestamp.fromMillis(finishedAt.toMillis()+86400000)});
   batch.update(db.doc(`adminAudit/${current.data().auditId}`),{state:'completed',finishedAt});
   await batch.commit();

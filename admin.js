@@ -63,6 +63,31 @@ function createAdmin(db,auth,adminUids,maintenance,invalidateRoom){
         players:r.players.map(p=>({name:p.name,index:p.index,status:p.status,latencyMs:p.latencyMs||0})),botSeats:r.botSeats||[],
         createdAt:r.createdAt?.toMillis()||0,updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt?.toMillis()||0};})};
     }
+    if(action==='reports'){
+      if(Object.keys(data).some(k=>k!=='cursor'))throw new AppError('invalid-argument','طلب غير صالح');
+      const docs=await db.collection('reports').orderBy('createdAt','desc').limit(30).get();
+      return {items:docs.docs.map(doc=>{const r=doc.data();return {id:doc.id,fromUid:r.fromUid,fromName:r.fromName||'',
+        toUid:r.toUid,toName:r.toName||'',reason:r.reason,note:r.note||'',status:r.status||'open',
+        createdAt:r.createdAt?.toMillis()||0,resolvedAt:r.resolvedAt?.toMillis()||0};})};
+    }
+    if(action==='resolveReport'){
+      const {reportId,status}=data;
+      if(!validId(reportId)||!['closed','actioned'].includes(status)||
+          Object.keys(data).some(k=>!['reportId','status'].includes(k)))
+        throw new AppError('invalid-argument','بلاغ أو حسم غير صالح');
+      const reportRef=db.doc(`reports/${reportId}`),auditRef=db.collection('adminAudit').doc();
+      return db.runTransaction(async tx=>{
+        const doc=await tx.get(reportRef);
+        if(!doc.exists)throw new AppError('not-found','البلاغ غير موجود');
+        const now=Timestamp.now();
+        // Resolved reports are kept 90 days for reference, then the
+        // maintenance expiry sweep removes them; open ones live 180 days.
+        tx.update(reportRef,{status,resolvedBy:actor,resolvedAt:now,
+          expiresAt:Timestamp.fromMillis(now.toMillis()+90*86400000)});
+        tx.create(auditRef,{actor,action,target:reportId,state:'completed',createdAt:now});
+        return {status};
+      });
+    }
     if(action==='audit'){
       const docs=await db.collection('adminAudit').orderBy('createdAt','desc').limit(30).get();
       return {items:docs.docs.map(doc=>{const {finishedAt,...entry}=doc.data();return {...entry,createdAt:entry.createdAt.toMillis(),finishedAt:finishedAt?.toMillis()||null};})};

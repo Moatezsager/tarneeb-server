@@ -267,15 +267,17 @@ function filterRows(){
 const columns={
   rooms:['الغرفة','المضيف','الحالة','المقاعد','آخر نشاط','الإجراء'],
   users:['اللاعب','المعرّف','آخر اتصال','الحالة','الذهب','الإجراء'],
+  reports:['المُبلَّغ عنه','المُبلِّغ','السبب والملاحظة','الوقت','الحالة','الإجراء'],
   audit:['المسؤول','الإجراء','الهدف','الوقت','الحالة','التفاصيل'],
 };
-const titles={rooms:'الغرف',users:'المستخدمون',audit:'سجل الإدارة'};
+const titles={rooms:'الغرف',users:'المستخدمون',reports:'البلاغات',audit:'سجل الإدارة'};
 const hints={
   rooms:'آخر 30 غرفة · نقطة خضراء متصل، باهتة منقطع، صفراء بوت · تُحذف الغرفة عند الفوز أو مغادرة آخر لاعب.',
   users:'25 حسابًا في الصفحة · «آخر اتصال» من نبضات اللاعب، وبريد الدخول يظهر تحته.',
+  reports:'آخر 30 بلاغًا من اللاعبين · البلاغ لا يعاقب أحدًا تلقائيًا ولا يصل للمُبلَّغ عنه؛ راجعه ثم أغلقه أو علّمه «تم الإجراء».',
   audit:'آخر 30 إجراء · تُعرض إضافات الذهب وطلبات الحذف وإنهاء الجلسات هنا.',
 };
-const auditActions={userStatus:'حالة الحساب',closeRoom:'إغلاق غرفة',creditGold:'إضافة ذهب',deleteUser:'حذف حساب',revokeSessions:'إنهاء جلسات'};
+const auditActions={userStatus:'حالة الحساب',closeRoom:'إغلاق غرفة',creditGold:'إضافة ذهب',deleteUser:'حذف حساب',revokeSessions:'إنهاء جلسات',resolveReport:'حسم بلاغ'};
 const roomStates={waiting:['انتظار','warn'],playing:['يلعب','ok'],finished:['انتهت','muted']};
 function seatMap(item){
   const wrap=document.createElement('span');
@@ -342,6 +344,28 @@ function renderAudit(row,item){
   cellNode(row,columns.audit[4],item.state==='completed'?pill('اكتمل','ok'):pill('قيد المعالجة','warn'));
   cell(row,columns.audit[5],item.action==='creditGold'?'+'+number.format(item.amount)+' · من '+number.format(item.before)+' إلى '+number.format(item.after):'—');
 }
+const reportReasons={abuse:'إساءة',cheating:'غش',spam:'إزعاج',other:'أخرى'};
+const reportStates={open:['جديد','warn'],closed:['مغلق','muted'],actioned:['تم الإجراء','ok']};
+function renderReport(row,item){
+  const target=cell(row,columns.reports[0],item.toName||'لاعب');
+  const targetUid=document.createElement('small');targetUid.textContent=item.toUid;target.append(targetUid);
+  const reporter=cell(row,columns.reports[1],item.fromName||'لاعب');
+  const reporterUid=document.createElement('small');reporterUid.textContent=item.fromUid;reporter.append(reporterUid);
+  const reason=cell(row,columns.reports[2],reportReasons[item.reason]||item.reason);
+  if(item.note){const note=document.createElement('small');note.textContent=item.note;reason.append(note);}
+  cellNode(row,columns.reports[3],stamp(item.createdAt,''));
+  const [label,kind]=reportStates[item.status]||[item.status,'muted'];
+  cellNode(row,columns.reports[4],pill(label,kind));
+  const actions=cell(row,columns.reports[5],'');
+  if(item.status!=='open'){actions.textContent='—';return;}
+  for(const [title,status] of [['تم الإجراء','actioned'],['إغلاق','closed']]){
+    actionButton(actions,title,async()=>{
+      await api('api/resolveReport',{reportId:item.id,status});
+      await load(false,true);
+      notice(status==='actioned'?'عُلّم البلاغ بأنه تم الإجراء.':'أُغلق البلاغ.');
+    },status==='actioned'?'primary':'');
+  }
+}
 function emptyRow(){
   const row=document.createElement('tr');
   row.className='empty-row';
@@ -374,6 +398,7 @@ async function load(next=false,keepPage=false){
       const row=document.createElement('tr');
       if(kind==='rooms')renderRoom(row,item);
       else if(kind==='users')renderUser(row,item);
+      else if(kind==='reports')renderReport(row,item);
       else renderAudit(row,item);
       $('rows').append(row);
     }

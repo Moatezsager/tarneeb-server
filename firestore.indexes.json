@@ -7,6 +7,7 @@
   ],
   "fieldOverrides": [
     {"collectionGroup":"roomSecrets","fieldPath":"state","indexes":[]},
-    {"collectionGroup":"operations","fieldPath":"result","indexes":[]}
+    {"collectionGroup":"operations","fieldPath":"result","indexes":[]},
+    {"collectionGroup":"reports","fieldPath":"note","indexes":[]}
   ]
 }
