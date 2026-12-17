@@ -41,7 +41,7 @@ test('leaderboard ranks complete profiles by experience and hides deleted or unf
   const service=createService(fake.db,()=>now);
   const board=await call(service,'leaderboard');
   assert.deepEqual(board.items.map(item=>item.uid),['u-top','u-mid','u-low']);
-  assert.deepEqual(board.items[0],{uid:'u-top',name:'عمر',avatar:'avatar_1',country:'LY',frame:'royal',effect:'',
+  assert.deepEqual(board.items[0],{uid:'u-top',name:'عمر',avatar:'avatar_1',country:'LY',frame:'royal',effect:'',table:'',
     points:840,wins:12,games:20,rating:1000,ratingTier:'غير مصنّف بعد',ratedGames:0});
   assert.equal(board.updatedAt,now);
   assert.equal(fake.reads(),1);

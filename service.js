@@ -42,10 +42,21 @@ const CATALOG=[
   {id:'aurora',kind:'effect',name:'شفق الزمرد',price:620},
   {id:'royal_sweep',kind:'effect',name:'لمعة التاج',price:780},
   {id:'ember_ring',kind:'effect',name:'جمر التنين',price:980},
+  // Batch 17 table sets (felt + card back as one set). Prices sit against
+  // the 10-22 gold daily reward and up to 18 gold/day of missions: the
+  // first set is about a week of play, the last a long-term goal.
+  {id:'classic',kind:'table',name:'لبّاد النادي',price:0},
+  {id:'sahara',kind:'table',name:'رمل الصحراء',price:150},
+  {id:'mediterranean',kind:'table',name:'بحر ليبيا',price:300},
+  {id:'tripoli_night',kind:'table',name:'ليل طرابلس',price:500},
+  {id:'marble',kind:'table',name:'رخام أبيض',price:800},
+  {id:'royal_gold',kind:'table',name:'ذهبي ملكي',price:1200},
 ];
 const validCosmetic=(value,kind)=>CATALOG.some(item=>item.id===value&&item.kind===kind)?value:'';
-const cosmetics=p=>({frame:validCosmetic(p.frame,'frame'),effect:validCosmetic(p.effect,'effect')});
-const storeView=(wallet,p)=>({gold:wallet?.gold||0,owned:wallet?.owned||[],equipped:validCosmetic(p.frame,'frame'),equippedEffect:validCosmetic(p.effect,'effect'),items:CATALOG});
+const cosmetics=p=>({frame:validCosmetic(p.frame,'frame'),effect:validCosmetic(p.effect,'effect'),table:validCosmetic(p.table,'table')});
+// A room always renders some set: unset, cleared or legacy values are classic.
+const tableSkinOf=value=>validCosmetic(value,'table')||'classic';
+const storeView=(wallet,p)=>({gold:wallet?.gold||0,owned:wallet?.owned||[],equipped:validCosmetic(p.frame,'frame'),equippedEffect:validCosmetic(p.effect,'effect'),equippedTable:tableSkinOf(p.table),items:CATALOG});
 const fail=(code,message)=>{throw new HttpsError(code,message);};
 const id=(x)=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(x);
 function str(x,min,max){if(typeof x!=='string'||x.trim().length<min||x.length>max)fail('invalid-argument','بيانات غير صالحة');return x.trim();}
@@ -69,7 +80,7 @@ const blockedIds=p=>(Array.isArray(p?.blocked)?p.blocked:[]).map(b=>typeof b==='
 const hasBlocked=(p,other)=>blockedIds(p).includes(other);
 // joinable/full count humans only: a waiting room filled with bots still
 // accepts a human who replaces a bot seat, exactly as joinRoom allows.
-function publicRoom(r){const {secret,gameState,chatCooldown,chat,botReaction,memberUids,kickedUids,rematchVotes,rematchUntil,progressionByUid,...data}=r;const humans=(r.players||[]).length;return {...data,pace:r.pace==='fast'?'fast':'normal',quickMatch:r.quickMatch===true,quickStartAt:r.quickStartAt?.toMillis?.()||0,full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
+function publicRoom(r){const {secret,gameState,chatCooldown,chat,botReaction,memberUids,kickedUids,rematchVotes,rematchUntil,progressionByUid,...data}=r;const humans=(r.players||[]).length;return {...data,tableSkin:tableSkinOf(r.tableSkin),pace:r.pace==='fast'?'fast':'normal',quickMatch:r.quickMatch===true,quickStartAt:r.quickStartAt?.toMillis?.()||0,full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
 // Room pace (batch 4): optional createRoom field, protocol 3 unchanged.
 // Rooms created before it (and old clients) have no pace and stay normal.
 // Fast shortens presentation/bot/collect waits most and the human turn to
@@ -150,6 +161,9 @@ function startRematch(r,secret,state,now){
     if(!r.players.length)return state;
   }else if(!r.players.every(p=>votes.has(p.uid)))return state;
   if(!r.players.some(p=>p.uid===r.hostId)){r.hostId=r.players[0].uid;r.hostName=r.players[0].name;}
+  // Batch 17: the rematch table wears the current host's set, including a
+  // set equipped during the finished match (the seat already carries it).
+  r.tableSkin=tableSkinOf(r.players.find(p=>p.uid===r.hostId)?.table);
   r.botSeats=[0,1,2,3].filter(i=>!r.players.some(p=>p.index===i));
   shuffleSeats(r);
   const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i)?.name||['سالم','عمر','خالد','علي'][i]);
@@ -231,7 +245,7 @@ function spectatorView(room,state,now,spectators){
     const p=(room.players||[]).find(player=>player.index===index);
     return p?{index,name:p.name,avatar:p.avatar,...cosmetics(p),country:p.country||'',
       human:true,status:p.status||'connected'}
-      :{index,name:state.names?.[index]||'بوت',avatar:'avatar_1',frame:'',effect:'',
+      :{index,name:state.names?.[index]||'بوت',avatar:'avatar_1',frame:'',effect:'',table:'',
         country:'',human:false,status:'connected'};
   });
   const view={phase:state.phase,round:state.round,target:state.target,
@@ -251,7 +265,7 @@ function spectatorView(room,state,now,spectators){
     revision:state.revision};
   return {spectating:true,pollAfterMs:SPECTATOR_POLL_MS,serverTime:now,
     room:{_id:room._id,hostName:room.hostName,status:room.status,isPublic:true,locked:false,
-      mode:room.mode,target:room.target,difficulty:room.difficulty,
+      mode:room.mode,target:room.target,difficulty:room.difficulty,tableSkin:tableSkinOf(room.tableSkin),
       pace:room.pace==='fast'?'fast':'normal',players:seats.filter(seat=>seat.human),
       seats,botSeats:[...(room.botSeats||[])],spectators,
       createdAt:room.createdAt.toMillis(),updatedAt:room.updatedAt.toMillis(),
@@ -722,16 +736,24 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
         }
         if(op==='equipItem'){
           const slot=item?.kind??d.slot??'frame';
-          if(!['frame','effect'].includes(slot)||(d.slot!==undefined&&d.slot!==slot))fail('invalid-argument','خانة تجهيز غير صالحة');
-          if(item&&!wallet.owned.includes(item.id))fail('permission-denied','اشترِ القطعة أولًا');
+          if(!['frame','effect','table'].includes(slot)||(d.slot!==undefined&&d.slot!==slot))fail('invalid-argument','خانة تجهيز غير صالحة');
+          // A price-0 set (classic) equips without a prior purchase.
+          if(item&&item.price>0&&!wallet.owned.includes(item.id))fail('permission-denied','اشترِ القطعة أولًا');
           const active=await tx.get(ref(`activeRooms/${uid}`));
           if(active.exists){
             const roomRef=ref(`rooms/${active.data().roomId}`);
             const room=(await tx.get(roomRef)).data();
             const current=room?.protocolVersion===VERSION&&room.players.find(player=>player.uid===uid);
-            if(current&&room.status!=='finished'&&room.expiresAt.toMillis()>now&&current[slot]!==d.itemId){
+            // Batch 17: the host's set is the room's set while waiting, in
+            // the same room update that mirrors the seat. During play or
+            // the finished vote the room keeps its look; only the seat
+            // changes, and a rematch picks the host's set up from the seat
+            // (so a table equip is mirrored into a finished seat too).
+            const skin=slot==='table'?tableSkinOf(d.itemId):null;
+            const skinDue=!!current&&skin&&room.hostId===uid&&room.status==='waiting'&&tableSkinOf(room.tableSkin)!==skin;
+            if(current&&(room.status!=='finished'||slot==='table')&&room.expiresAt.toMillis()>now&&(current[slot]!==d.itemId||skinDue)){
               current[slot]=d.itemId;
-              tx.update(roomRef,{players:room.players,revision:room.revision+1,updatedAt:stamp(now)});
+              tx.update(roomRef,{players:room.players,...(skinDue?{tableSkin:skin}:{}),revision:room.revision+1,updatedAt:stamp(now)});
             }
           }
           p[slot]=d.itemId;
@@ -954,7 +976,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       const collision=await tx.getAll(ref(`rooms/${roomId}`),ref(`roomResults/${roomId}`));
       if(collision.some(doc=>doc.exists))fail('aborted','أعد إنشاء الغرفة');
       if(finishedOld)await detachFinished(tx,uid,finishedOld,now);
-      const r={_id:roomId,protocolVersion:VERSION,code,hostId:uid,hostName:me.name,status:'waiting',isPublic:d.isPublic,locked:!!password,mode:d.mode,target:d.target,difficulty:d.difficulty,pace:d.pace??'normal',players:[player(me,0)],botSeats:[],memberUids:[uid],revision:0,createdAt:stamp(now),updatedAt:stamp(now),expiresAt:stamp(now+6*HOUR)};
+      const r={_id:roomId,protocolVersion:VERSION,code,hostId:uid,hostName:me.name,status:'waiting',isPublic:d.isPublic,locked:!!password,mode:d.mode,target:d.target,difficulty:d.difficulty,pace:d.pace??'normal',tableSkin:tableSkinOf(me.table),players:[player(me,0)],botSeats:[],memberUids:[uid],revision:0,createdAt:stamp(now),updatedAt:stamp(now),expiresAt:stamp(now+6*HOUR)};
       const salt=prepared?.salt||randomBytes(16).toString('hex');
       const secret={salt,passwordHash:password?(prepared?.passwordHash||await passwordHash(password,salt)):'',presence:{[uid]:now}};
       notePresence(roomId,uid,now);
@@ -1026,7 +1048,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       const collision=await tx.getAll(ref(`rooms/${roomId}`),ref(`roomResults/${roomId}`));
       if(collision.some(doc=>doc.exists))fail('aborted','أعد المحاولة');
       if(finishedOld)await detachFinished(tx,uid,finishedOld,now);
-      const r={_id:roomId,protocolVersion:VERSION,code,hostId:uid,hostName:me.name,status:'waiting',isPublic:true,locked:false,mode:'FFA',target,difficulty,pace,quickMatch:true,quickStartAt:stamp(now+QUICK_START_MS),players:[player(me,0)],botSeats:[],memberUids:[uid],revision:0,createdAt:stamp(now),updatedAt:stamp(now),expiresAt:stamp(now+6*HOUR)};
+      const r={_id:roomId,protocolVersion:VERSION,code,hostId:uid,hostName:me.name,status:'waiting',isPublic:true,locked:false,mode:'FFA',target,difficulty,pace,quickMatch:true,quickStartAt:stamp(now+QUICK_START_MS),tableSkin:tableSkinOf(me.table),players:[player(me,0)],botSeats:[],memberUids:[uid],revision:0,createdAt:stamp(now),updatedAt:stamp(now),expiresAt:stamp(now+6*HOUR)};
       const secret={salt:randomBytes(16).toString('hex'),passwordHash:'',presence:{[uid]:now}};
       notePresence(roomId,uid,now);
       await saveRoom(tx,r,secret,null,now);tx.set(ref(`activeRooms/${uid}`),{roomId});
@@ -1254,7 +1276,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       const touchDue=r.status!=='finished'&&now-r.updatedAt.toMillis()>150000;
       if(!r.players.some(p=>p.uid===r.hostId&&p.status==='connected')){
         const leader=r.players.find(p=>p.status==='connected');
-        if(leader){r.hostId=leader.uid;r.hostName=leader.name;changed=true;roomChanged=true;}
+        if(leader){r.hostId=leader.uid;r.hostName=leader.name;if(r.status==='waiting')r.tableSkin=tableSkinOf(leader.table);changed=true;roomChanged=true;}
       }
       // Quick-match rooms start themselves: at four humans at once, or at
       // the deadline with bots filling empty seats, driven by any member's
@@ -1405,7 +1427,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       .filter(r=>r.expiresAt.toMillis()>now&&!r.locked&&!r.memberUids.includes(uid)&&
         !(r.kickedUids||[]).includes(uid)&&!r.memberUids.some(member=>hasBlocked(me,member)))
       .map(r=>({roomId:r._id,hostName:r.hostName,target:r.target,difficulty:r.difficulty,
-        pace:r.pace==='fast'?'fast':'normal',humans:r.players.length,
+        pace:r.pace==='fast'?'fast':'normal',tableSkin:tableSkinOf(r.tableSkin),humans:r.players.length,
         players:r.players.map(p=>({index:p.index,name:p.name,avatar:p.avatar,...cosmetics(p),country:p.country||''})),
         spectators:spectatorCount(r._id,now),updatedAt:r.updatedAt.toMillis()}));
     return {items,serverTime:now,pollAfterMs:10000};
@@ -1488,7 +1510,9 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
     if(op==='equipItem'){
       const slot=CATALOG.find(item=>item.id===d.itemId)?.kind??d.slot??'frame';
       for(const entry of liveRooms.values())
-        for(const p of entry.r.players)if(p.uid===uid){p[slot]=d.itemId;entry.dirtyRoom=true;}
+        for(const p of entry.r.players)if(p.uid===uid){p[slot]=d.itemId;
+          if(slot==='table'&&entry.r.hostId===uid&&entry.r.status==='waiting')entry.r.tableSkin=tableSkinOf(d.itemId);
+          entry.dirtyRoom=true;}
     }
     return result;
   }

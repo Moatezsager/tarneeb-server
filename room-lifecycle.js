@@ -8,6 +8,9 @@ function removeMember(room, secret, uid) {
     const host = room.players.find(player => player.status === 'connected') || room.players[0];
     room.hostId = host?.uid || '';
     room.hostName = host?.name || '';
+    // Batch 17: a waiting room wears its host's table set (the seat value
+    // is already sanitized); a playing/finished room keeps its look.
+    if (room.status === 'waiting') room.tableSkin = host?.table || 'classic';
   }
 }
 
