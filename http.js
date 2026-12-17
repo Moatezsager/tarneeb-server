@@ -11,9 +11,19 @@ async function body(req){
   for await(const chunk of req){size+=chunk.length;if(size>8192)throw new AppError('invalid-argument','الطلب أكبر من المسموح');chunks.push(chunk);}
   try{const value=JSON.parse(Buffer.concat(chunks).toString('utf8'));if(!value||typeof value!=='object'||Array.isArray(value))throw Error();return value;}catch{throw new AppError('invalid-argument','JSON غير صالح');}
 }
-function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,projectId,production=true,webOrigins=[],maintenance,notifications}){
+function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,projectId,production=true,webOrigins=[],maintenance,notifications,preAuthLimit=1500,authLimit=6000}){
   const authDomain=projectId?`${projectId}.firebaseapp.com`:'';
-  const start=Date.now(),metrics={requests:0,errors:0,inFlight:0,authShared:0};let window=0,attempts=0;
+  const start=Date.now(),metrics={requests:0,errors:0,inFlight:0,authShared:0};let window=0,preAuthAttempts=0,authAttempts=0;
+  // Separate budgets: an unauthenticated flood exhausts only the pre-auth
+  // budget, never the authenticated players' budget. No per-IP limit: behind
+  // Render's proxy the client IP cannot be proven from X-Forwarded-For here,
+  // and trusting a spoofable header would be worse than none.
+  function charge(bucket){
+    const minute=Math.floor(Date.now()/60000);
+    if(window!==minute){window=minute;preAuthAttempts=0;authAttempts=0;}
+    if(bucket==='preAuth'){if(++preAuthAttempts>preAuthLimit)throw new AppError('resource-exhausted','طلبات كثيرة');}
+    else if(++authAttempts>authLimit)throw new AppError('resource-exhausted','طلبات كثيرة');
+  }
   const verifying=new Map();
   // Share only overlapping checks; completed claims are never cached or exempt from revocation checks.
   async function verifyOnline(token){
@@ -52,18 +62,22 @@ function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,project
       }
     }
     metrics.requests++;
-    if(metrics.inFlight>=32){json(res,503,{error:{status:'UNAVAILABLE',message:'الخادم مشغول؛ أعد المحاولة'}});return;}
+    // Static admin files and config are memory buffers: they never consume
+    // an attempts budget or a concurrency slot.
+    if(req.method==='GET'&&files.has(route.pathname)){const file=files.get(route.pathname);res.writeHead(200,{'Content-Type':file.type+'; charset=utf-8'});res.end(file.content);return;}
+    if(req.method==='GET'&&route.pathname==='/admin/config'){json(res,200,{apiKey:webApiKey,projectId,authDomain});return;}
+    // Reserve concurrency for credentialed requests: slow unauthenticated
+    // connections can hold at most 16 of 48 slots.
+    const credentialed=/^Bearer /.test(req.headers.authorization||'')||(req.headers.cookie||'').includes('tarneeb_admin=');
+    if(metrics.inFlight>=(credentialed?48:16)){json(res,503,{error:{status:'UNAVAILABLE',message:'الخادم مشغول؛ أعد المحاولة'}});return;}
     metrics.inFlight++;
     let holdingSlot=true;
     try{
-      const minute=Math.floor(Date.now()/60000);if(window!==minute){window=minute;attempts=0;}
-      if(++attempts>6000)throw new AppError('resource-exhausted','طلبات كثيرة');
-      if(req.method==='GET'&&files.has(route.pathname)){const file=files.get(route.pathname);res.writeHead(200,{'Content-Type':file.type+'; charset=utf-8'});res.end(file.content);return;}
-      if(req.method==='GET'&&route.pathname==='/admin/config'){json(res,200,{apiKey:webApiKey,projectId,authDomain});return;}
       if(req.method==='POST'&&route.pathname.startsWith('/admin/')){
-        if(req.headers.origin!==origin)throw new AppError('permission-denied','مصدر الطلب غير مسموح');
+        if(req.headers.origin!==origin){charge('preAuth');throw new AppError('permission-denied','مصدر الطلب غير مسموح');}
       }
       if(req.method==='POST'&&route.pathname==='/admin/session'){
+        charge('preAuth');
         const input=await body(req);if(typeof input.idToken!=='string'||input.idToken.length>7000)throw new AppError('invalid-argument','جلسة غير صالحة');
         let claims;try{claims=await auth.verifyIdToken(input.idToken,true);}catch{throw new AppError('unauthenticated','الدخول غير صالح');}
         if(!adminUids.has(claims.uid))throw new AppError('permission-denied','الحساب غير مسجل كمسؤول');
@@ -73,10 +87,13 @@ function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,project
         json(res,200,{result:{uid:claims.uid}});return;
       }
       if(req.method==='POST'&&route.pathname==='/admin/logout'){
+        charge('preAuth');
         res.setHeader('Set-Cookie',`tarneeb_admin=; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=0${production?'; Secure':''}`);json(res,200,{result:{signedOut:true}});return;
       }
       if(route.pathname.startsWith('/admin/api/')){
-        const claims=await adminSession(req),action=route.pathname.slice(11);
+        let claims;try{claims=await adminSession(req);}catch(error){charge('preAuth');throw error;}
+        charge('auth');
+        const action=route.pathname.slice(11);
         if(req.method==='GET'&&action==='status'){json(res,200,{result:{uid:claims.uid,uptimeSeconds:Math.floor((Date.now()-start)/1000),memoryMB:Math.round(process.memoryUsage().rss/1048576),node:process.version,...metrics,usage:execute.stats,diagnostics:execute.diagnostics?.(),cleanup:maintenance?.snapshot()}});return;}
         if(req.method==='GET'&&['users','rooms','audit'].includes(action)){json(res,200,{result:await admin(claims.uid,action,{cursor:route.searchParams.get('cursor')||''})});return;}
         if(req.method==='GET'&&action==='findUser'){json(res,200,{result:await admin(claims.uid,'findUser',{query:route.searchParams.get('q')||''})});return;}
@@ -84,9 +101,10 @@ function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,project
         throw new AppError('not-found','مسار غير موجود');
       }
       if(req.method==='POST'&&route.pathname==='/online'){
-        const token=/^Bearer ([^\s]{1,7000})$/.exec(req.headers.authorization||'')?.[1];if(!token)throw new AppError('unauthenticated','سجل الدخول');
+        const token=/^Bearer ([^\s]{1,7000})$/.exec(req.headers.authorization||'')?.[1];if(!token){charge('preAuth');throw new AppError('unauthenticated','سجل الدخول');}
         const authStarted=performance.now();
-        let claims;try{claims=await verifyOnline(token);}catch{throw new AppError('unauthenticated','الجلسة غير صالحة أو الحساب محظور');}
+        let claims;try{claims=await verifyOnline(token);}catch{charge('preAuth');throw new AppError('unauthenticated','الجلسة غير صالحة أو الحساب محظور');}
+        charge('auth');
         const authMs=performance.now()-authStarted;
         const input=await body(req);if(Object.keys(input).length!==1||!input.data)throw new AppError('invalid-argument','طلب غير صالح');
         if(input.data.op==='listenNotifications'&&notifications){
@@ -105,6 +123,7 @@ function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,project
         res.setHeader('Access-Control-Expose-Headers','Server-Timing');
         json(res,200,{result});return;
       }
+      charge('preAuth');
       throw new AppError('not-found','مسار غير موجود');
     }catch(err){
       metrics.errors++;const known=err instanceof AppError;

@@ -7,18 +7,25 @@ const {processDeletion} = require('./account-deletion');
 
 const INTERVAL_MS = 120000;
 const ABANDONED_MS = 180000;
+// A playing room survives a collective disconnect of up to 20 minutes;
+// waiting rooms keep the 3-minute threshold. The room's own 6-hour expiry
+// still bounds everything.
+const ABANDONED_PLAYING_MS = 20*60000;
 const EXPIRY_INTERVAL_MS = 15*60000;
-const EXPIRING = ['rooms','roomSecrets','roomResults','operations','friendRequests','roomInvites','rateLimits','accountDeletions'];
+// No rateLimits collection: rate limiting is in process memory (service.js)
+// and nothing writes that collection, so sweeping it only burned reads.
+const EXPIRING = ['rooms','roomSecrets','roomResults','operations','friendRequests','roomInvites','accountDeletions'];
 // Audit rows are the only collection without expiresAt. Keep 180 days by default;
 // set AUDIT_RETENTION_DAYS=0 to retain them forever, or a smaller number to trim more.
 const rawAuditDays = Number(process.env.AUDIT_RETENTION_DAYS);
 const AUDIT_RETENTION_DAYS = Number.isFinite(rawAuditDays) && rawAuditDays >= 0 ? rawAuditDays : 180;
 const AUDIT_RETENTION_MS = AUDIT_RETENTION_DAYS*86400000;
 
-function createMaintenance(db, auth, invalidateRoom) {
-  const state = {running:false, lastRun:0, removed:0, accounts:0, audit:0, errors:0,
+function createMaintenance(db, auth, invalidateRoom, activityAt) {
+  const state = {running:false, lastRun:0, removed:0, accounts:0, audit:0, errors:0, skippedIdleCycles:0,
     intervalSeconds:INTERVAL_MS/1000, expirySeconds:EXPIRY_INTERVAL_MS/1000, auditRetentionDays:AUDIT_RETENTION_DAYS};
-  let pointerCursor, nextPointerScan = 0, nextExpirySweep = 0, nextAuditSweep = 0, rerun = false;
+  let nextExpirySweep = 0, nextAuditSweep = 0, rerun = false, forceNext = false;
+  let hasRunFull = false, pendingWork = false;
   const snapshot = () => ({...state,nextRunAt:state.lastRun?state.lastRun+INTERVAL_MS:0,nextExpiryAt:nextExpirySweep,nextAuditAt:AUDIT_RETENTION_MS?nextAuditSweep:0});
 
   function failure(error) {
@@ -40,11 +47,24 @@ function createMaintenance(db, auth, invalidateRoom) {
   }
   async function run() {
     if (state.running) return snapshot();
+    // Idle skip: with no player activity for 25 minutes (beyond the playing
+    // stale threshold, so live rooms were already judged) and no pending
+    // deletion/expiry backlog, queries would only burn Spark reads. The
+    // first cycle after startup and any explicit request() always run full;
+    // expiry cleanup of old documents simply waits for the next activity.
+    const idleSince = activityAt ? Date.now()-activityAt() : 0;
+    if (hasRunFull && !forceNext && !pendingWork && activityAt && idleSince>25*60000) {
+      state.skippedIdleCycles++;
+      state.lastRun = Date.now();
+      return snapshot();
+    }
+    forceNext = false;
     state.running = true;
     state.removed = state.accounts = state.audit = state.errors = 0;
     const now = Timestamp.now();
     try {
       const jobs = await db.collection('accountDeletions').where('nextAttemptAt','<=',now).limit(4).get();
+      pendingWork = jobs.docs.length>0;
       for (const job of jobs.docs) {
         try { if (await processDeletion(db,auth,job.ref,invalidateRoom)) state.accounts++; }
         catch (error) {
@@ -68,6 +88,7 @@ function createMaintenance(db, auth, invalidateRoom) {
           backlog=backlog||count===80;
         }
         nextExpirySweep=now.toMillis()+(backlog?INTERVAL_MS:EXPIRY_INTERVAL_MS);
+        pendingWork=pendingWork||backlog;
       }
       if(AUDIT_RETENTION_MS && now.toMillis()>=nextAuditSweep){
         const count=await sweep(db.collection('adminAudit').where('createdAt','<=',Timestamp.fromMillis(now.toMillis()-AUDIT_RETENTION_MS)),
@@ -75,39 +96,28 @@ function createMaintenance(db, auth, invalidateRoom) {
         nextAuditSweep=now.toMillis()+(count===80?INTERVAL_MS:24*3600000);
       }
       const cutoff = Timestamp.fromMillis(now.toMillis()-ABANDONED_MS);
+      const playingCutoff = now.toMillis()-ABANDONED_PLAYING_MS;
       const stale = db.collection('rooms').where('protocolVersion','in',[2,VERSION])
         .where('updatedAt','<=',cutoff).orderBy('updatedAt','desc');
       await sweep(stale, async doc => {
         const removed=await db.runTransaction(async tx => {
           const room = (await tx.get(doc.ref)).data();
           if (!room || room.updatedAt.toMillis()>cutoff.toMillis()) return false;
+          // Playing rooms get the longer threshold; the partial updatedAt
+          // touch from live polls keeps them far from either cutoff.
+          if (room.status==='playing' && room.updatedAt.toMillis()>playingCutoff) return false;
           await removeRoom(tx,db,doc.id,room.memberUids);
           return true;
         });
         if(removed)invalidateRoom?.(doc.id);
         return removed;
       });
-
-      if (now.toMillis() >= nextPointerScan) {
-        nextPointerScan = now.toMillis()+15*60000;
-        let query = db.collection('activeRooms').orderBy('__name__');
-        if (pointerCursor) query=query.startAfter(pointerCursor);
-        const page = await query.limit(40).get();
-        pointerCursor = page.size===40 ? page.docs.at(-1).id : undefined;
-        for (const doc of page.docs) {
-          try {
-            const removed = await db.runTransaction(async tx => {
-              const pointer = (await tx.get(doc.ref)).data();
-              if (!pointer) return false;
-              const room = (await tx.get(db.doc(`rooms/${pointer.roomId}`))).data();
-              if (room?.memberUids?.includes(doc.id)) return false;
-              tx.delete(doc.ref);
-              return true;
-            });
-            if (removed) state.removed++;
-          } catch (error) { failure(error); }
-        }
-      }
+      // No activeRooms pointer scan: every reader (activeRoom, createRoom,
+      // joinRoom, equipItem) verifies the room and membership before
+      // trusting a pointer, and pointers are overwritten on the next
+      // create/join and deleted on leave, room removal and account deletion.
+      // Scanning up to 40 pointers every 15 minutes only burned reads.
+      hasRunFull = true;
     } catch (error) { failure(error); }
     finally {
       state.running = false;
@@ -118,6 +128,9 @@ function createMaintenance(db, auth, invalidateRoom) {
   }
   function request(forceExpiry=false) {
     if(forceExpiry)nextExpirySweep=0;
+    // An explicit request (admin cleanup, queued account deletion) always
+    // runs a full cycle, never an idle skip.
+    forceNext=true;
     if (state.running) rerun=true;
     else void run();
   }
