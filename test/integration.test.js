@@ -667,3 +667,35 @@ test('emulator: fast pace room is stored, listed and reveals faster; legacy room
   await call('b4-guest','leave',{roomId:legacy.room._id});
   await reject(call('b4-guest','createRoom',{mode:'FFA',target:31,difficulty:1,isPublic:true,password:'',pace:'turbo'}),'invalid-argument');
 });
+
+test('emulator: concurrent quick match presses fill one room, fifth overflows, deadline starts with bots',{skip:!enabled},async()=>{
+  const uids=['qm-one','qm-two','qm-three','qm-four','qm-five'];
+  for(const uid of uids)await eprofile(uid);
+  const prefs={pace:'fast',difficulty:2,target:101};
+  const results=await Promise.all(uids.map(uid=>call(uid,'quickMatch',prefs)));
+  const rooms=new Map();
+  for(const r of results)rooms.set(r.room._id,(rooms.get(r.room._id)||0)+1);
+  assert.equal(rooms.size,2,'five concurrent presses make exactly two rooms');
+  const sizes=[...rooms.values()].sort();
+  assert.deepEqual(sizes,[1,4],'one full room and one overflow, never a fifth seat');
+  const full=results.find(r=>rooms.get(r.room._id)===4);
+  const stored=(await db.doc(`rooms/${full.room._id}`).get()).data();
+  assert.equal(stored.players.length,4);
+  assert.equal(new Set(stored.players.map(p=>p.index)).size,4,'unique seats under race');
+  assert.equal(stored.status,'playing','full quick room starts at once');
+  const fifth=results.find(r=>rooms.get(r.room._id)===1);
+  assert.equal(fifth.quickMatch.matched,'created');
+  assert.equal(fifth.room.status,'waiting');
+  now+=13000;
+  const started=await call('qm-five','poll',{roomId:fifth.room._id}).catch(async()=>{
+    // qm-five may be in the full room; poll whoever owns the overflow room.
+    const owner=fifth.room.players[0].uid;
+    return call(owner,'poll',{roomId:fifth.room._id});
+  });
+  assert.equal(started.room.status,'playing','deadline starts overflow room with bots');
+  assert.equal(started.room.botSeats.length,3);
+  for(const uid of uids){
+    const active=await call(uid,'activeRoom');
+    if(active.roomId)await call(uid,'leave',{roomId:active.roomId});
+  }
+});

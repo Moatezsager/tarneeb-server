@@ -9,7 +9,7 @@ const {completeProfile,validateProfileEdit}=require('./profile');
 const {removeMember,removeRoom}=require('./room-lifecycle');
 const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS}=require('./account-data');
 const {queueDeletion}=require('./account-deletion');
-const VERSION=3, HOUR=3600000, REMATCH_MS=120000;
+const VERSION=3, HOUR=3600000, REMATCH_MS=120000, QUICK_START_MS=12000;
 // The hub sends a presence heartbeat every 3 minutes; the previous 150s window
 // showed a seated player as offline for 30s between beats. Keep a margin.
 const ONLINE_MS=200000;
@@ -57,7 +57,7 @@ const blockedIds=p=>(Array.isArray(p?.blocked)?p.blocked:[]).map(b=>typeof b==='
 const hasBlocked=(p,other)=>blockedIds(p).includes(other);
 // joinable/full count humans only: a waiting room filled with bots still
 // accepts a human who replaces a bot seat, exactly as joinRoom allows.
-function publicRoom(r){const {secret,gameState,chatCooldown,chat,botReaction,memberUids,kickedUids,rematchVotes,rematchUntil,...data}=r;const humans=(r.players||[]).length;return {...data,pace:r.pace==='fast'?'fast':'normal',full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
+function publicRoom(r){const {secret,gameState,chatCooldown,chat,botReaction,memberUids,kickedUids,rematchVotes,rematchUntil,...data}=r;const humans=(r.players||[]).length;return {...data,pace:r.pace==='fast'?'fast':'normal',quickMatch:r.quickMatch===true,quickStartAt:r.quickStartAt?.toMillis?.()||0,full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
 // Room pace (batch 4): optional createRoom field, protocol 3 unchanged.
 // Rooms created before it (and old clients) have no pace and stay normal.
 // Fast shortens presentation/bot/collect waits most and the human turn to
@@ -491,6 +491,74 @@ function createService(db, clock=Date.now, notifications, options={}){
       notePresence(roomId,uid,now);
       await saveRoom(tx,r,secret,null,now);tx.set(ref(`activeRooms/${uid}`),{roomId});return reply(r,null,uid,now);
     }
+    if(op==='quickMatch'){
+      // One tap into a ready table. The server picks an existing public
+      // waiting room matching the player's pace/difficulty/target, else
+      // creates a quick room that auto-starts with bots after a short
+      // deadline, so nobody waits alone. Repeat presses return the room
+      // the player is already in; the whole match runs in one transaction,
+      // so two players pressing together cannot overfill a seat.
+      keys(d,['pace','difficulty','target']);
+      const pace=d.pace??'normal',difficulty=d.difficulty??1,target=d.target??61;
+      if(!['normal','fast'].includes(pace)||![0,1,2].includes(difficulty)||![31,61,101].includes(target))fail('invalid-argument','إعدادات مطابقة غير صالحة');
+      const me=await profile(tx,uid);
+      if(!completeProfile(me))fail('failed-precondition','أكمل ملف اللاعب أولًا');
+      const active=await tx.get(ref(`activeRooms/${uid}`));
+      let finishedOld=null;
+      if(active.exists){
+        const old=await tx.get(ref(`rooms/${active.data().roomId}`));
+        if(old.exists&&old.data().protocolVersion===VERSION&&old.data().memberUids.includes(uid)&&old.data().expiresAt.toMillis()>now){
+          if(old.data().status!=='finished'){
+            const [,secret,state]=await roomData(tx,old.id);
+            notePresence(old.id,uid,now);
+            return {...reply(old.data(),state,uid,now),quickMatch:{matched:'resumed'}};
+          }
+          finishedOld=old.data();
+        }
+      }
+      // Bounded scan, same page size as listRooms: at most 20 room reads
+      // plus one host profile and one secret for the chosen room.
+      const page=await tx.get(db.collection('rooms').where('protocolVersion','==',VERSION).where('status','==','waiting').where('isPublic','==',true).orderBy('__name__').limit(20));
+      const candidates=page.docs.map(doc=>doc.data()).filter(r=>
+        r.expiresAt.toMillis()>now&&!r.locked&&r.players.length>=1&&r.players.length<4&&
+        (r.pace??'normal')===pace&&(r.difficulty??1)===difficulty&&(r.target??61)===target&&
+        !(r.kickedUids||[]).includes(uid)&&!r.memberUids.some(member=>hasBlocked(me,member)))
+        .sort((a,b)=>(b.quickMatch===true)-(a.quickMatch===true)||b.players.length-a.players.length||a.createdAt.toMillis()-b.createdAt.toMillis());
+      for(const r of candidates){
+        // Same block rule as joinRoom: the host's list costs one read.
+        if(r.hostId&&r.hostId!==uid){
+          const host=(await tx.get(ref(`users/${r.hostId}`))).data();
+          if(host&&hasBlocked(host,uid))continue;
+        }
+        const secretDoc=await tx.get(ref(`roomSecrets/${r._id}`));
+        if(!secretDoc.exists)continue;
+        const secret=secretDoc.data();
+        if(finishedOld)await detachFinished(tx,uid,finishedOld,now);
+        const seat=[0,1,2,3].find(i=>!r.players.some(p=>p.index===i));
+        r.players.push(player(me,seat));r.botSeats=(r.botSeats||[]).filter(i=>i!==seat);r.memberUids.push(uid);
+        secret.presence[uid]=now;notePresence(r._id,uid,now);
+        let state=null;
+        if(r.quickMatch&&r.players.length>=4){
+          r.botSeats=[];shuffleSeats(r);
+          const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i).name);
+          state=engine.start(names,r.target,r.difficulty);state.swap_preview={};gate(state,'reveal',paceOf(r).reveal,now);
+          r.status='playing';
+        }
+        const secretDue=state!==null||!secret.expiresAt||secret.expiresAt.toMillis()-now<HOUR;
+        await saveRoom(tx,r,secret,state,now,{room:true,secret:secretDue});
+        tx.set(ref(`activeRooms/${uid}`),{roomId:r._id});
+        return {...reply(r,state,uid,now),quickMatch:{matched:'joined'}};
+      }
+      const alphabet='ABCDEFGHJKLMNPQRSTUVWXYZ23456789',bytes=randomBytes(6),code=Array.from(bytes,x=>alphabet[x%alphabet.length]).join(''),roomId=`v${VERSION}_${code}`;
+      const collision=await tx.getAll(ref(`rooms/${roomId}`),ref(`roomResults/${roomId}`));
+      if(collision.some(doc=>doc.exists))fail('aborted','أعد المحاولة');
+      if(finishedOld)await detachFinished(tx,uid,finishedOld,now);
+      const r={_id:roomId,protocolVersion:VERSION,code,hostId:uid,hostName:me.name,status:'waiting',isPublic:true,locked:false,mode:'FFA',target,difficulty,pace,quickMatch:true,quickStartAt:stamp(now+QUICK_START_MS),players:[player(me,0)],botSeats:[],memberUids:[uid],revision:0,createdAt:stamp(now),updatedAt:stamp(now),expiresAt:stamp(now+6*HOUR)};
+      const secret={salt:randomBytes(16).toString('hex'),passwordHash:'',presence:{[uid]:now}};
+      notePresence(roomId,uid,now);
+      await saveRoom(tx,r,secret,null,now);tx.set(ref(`activeRooms/${uid}`),{roomId});
+      return {...reply(r,null,uid,now),quickMatch:{matched:'created',startsAt:now+QUICK_START_MS}};
+    }
     if(op==='invite'){
       keys(d,['roomId','toUid']);if(!id(d.toUid)||d.toUid===uid)fail('invalid-argument','مستلم غير صالح');const [r]=await roomData(tx,d.roomId),me=await profile(tx,uid),to=await profile(tx,d.toUid);
       if(hasBlocked(me,d.toUid)||hasBlocked(to,uid))fail('permission-denied','الدعوة غير متاحة');
@@ -683,6 +751,17 @@ function createService(db, clock=Date.now, notifications, options={}){
         const leader=r.players.find(p=>p.status==='connected');
         if(leader){r.hostId=leader.uid;r.hostName=leader.name;changed=true;roomChanged=true;}
       }
+      // Quick-match rooms start themselves: at four humans at once, or at
+      // the deadline with bots filling empty seats, driven by any member's
+      // poll (server-authoritative, no extra writes while waiting). A room
+      // nobody polls never starts and expires by maintenance as before.
+      if(r.quickMatch&&r.status==='waiting'&&(r.players.length>=4||now>=(r.quickStartAt?.toMillis?.()||Infinity))){
+        r.botSeats=[0,1,2,3].filter(i=>!r.players.some(p=>p.index===i));
+        shuffleSeats(r);
+        const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i)?.name||['سالم','عمر','خالد','علي'][i]);
+        state=engine.start(names,r.target,r.difficulty);state.swap_preview={};gate(state,'reveal',paceOf(r).reveal,now);
+        r.status='playing';changed=true;roomChanged=true;stateChanged=true;
+      }
       // advance() mutates the game state, and bot reactions also append to
       // room.chat; only the latter needs the rooms document written.
       const advanceRoom=()=>{
@@ -737,13 +816,13 @@ function createService(db, clock=Date.now, notifications, options={}){
   // rejoin, and cancel/removeFriend delete already-deleted relations.
   // Economy, gold, purchases, room creation, chat and admin-adjacent
   // operations keep their receipts.
-  const receiptlessOps=new Set(['move','fillBots','readyRound','nextRound','leave','joinRoom','cancelFriend','removeFriend']);
+  const receiptlessOps=new Set(['move','fillBots','readyRound','nextRound','leave','joinRoom','cancelFriend','removeFriend','quickMatch']);
   async function execute(uid,input){
     if(!id(uid))fail('unauthenticated','سجل دخولك أولًا');keys(input,['op','payload','requestId','protocolVersion']);if(input.protocolVersion!==VERSION)fail('failed-precondition','حدّث اللعبة إلى الإصدار الجديد');
     const op=str(input.op,1,32),d=input.payload??{},mutation=!readOps.has(op);if(mutation&&(!id(input.requestId)||input.requestId.length<16))fail('invalid-argument','معرّف عملية مطلوب');
     if(mutation)stats.mutations++;
     // Limit attempts, including failed passwords, separately from the operation transaction.
-    const now=clock(),sensitive=['joinRoom','createRoom','invite','requestFriend','deleteAccount'].includes(op),window=Math.floor(now/60000);
+    const now=clock(),sensitive=['joinRoom','createRoom','quickMatch','invite','requestFriend','deleteAccount'].includes(op),window=Math.floor(now/60000);
     // One Render instance: throttle in memory instead of billing a Firestore write per poll.
     if(rateLimits.size>=10000)for(const [key,value] of rateLimits)if(value.window!==window)rateLimits.delete(key);
     if(!rateLimits.has(uid)&&rateLimits.size>=10000)fail('resource-exhausted','الخادم مشغول؛ حاول لاحقًا');
