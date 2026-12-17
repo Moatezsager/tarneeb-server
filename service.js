@@ -10,6 +10,7 @@ const {removeMember,removeRoom}=require('./room-lifecycle');
 const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS,progressView,ratingTier,libyaDay,previousDay,dailyReward}=require('./account-data');
 const {queueDeletion}=require('./account-deletion');
 const {maskProfanity,containsProfanity}=require('./profanity');
+const {createQuota,wrapDb}=require('./quota');
 const VERSION=3, HOUR=3600000, REMATCH_MS=120000, QUICK_START_MS=12000;
 // Batch 10 (free-plan quota): a playing room lives in process memory and
 // Firestore is only a checkpoint store. A checkpoint lands at every round
@@ -215,7 +216,13 @@ function reply(room,state,uid,now){
   }
   return out;
 }
-function createService(db, clock=Date.now, notifications, options={}){
+function createService(rawDb, clock=Date.now, notifications, options={}){
+  // Batch 11: every Firestore operation in this process is counted toward
+  // the free-plan budget estimate; server.js shares one quota across
+  // service/admin/maintenance/http, tests get their own.
+  const quota=options.quota||createQuota({clock,limits:options.quotaLimits});
+  const db=wrapDb(rawDb,quota);
+  void quota.attach(db);
   // shortcut: single-instance memory limits reset on restart; share counters before scaling out.
   const rateLimits=new Map();
   // shortcut: five-second snapshots bound cross-instance staleness; use shared invalidation before scaling out.
@@ -235,6 +242,8 @@ function createService(db, clock=Date.now, notifications, options={}){
   // same assumption as rateLimits/presence above; a second instance would
   // need shared state before this cache could stay authoritative.
   const liveRooms=new Map(), roomQueues=new Map(), loadMiss=new Map();
+  const userInFlight=new Map(), deletionCache=new Map();
+  let creationWindow={minute:-1,count:0};
   const serviceStartedAt=clock();
   const clone=value=>value instanceof Timestamp?value:Array.isArray(value)?value.map(clone)
     :value&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([k,v])=>[k,clone(v)])):value;
@@ -248,11 +257,9 @@ function createService(db, clock=Date.now, notifications, options={}){
     entry.at=now;
     if(latencyMs>0){entry.latencyMs=latencyMs;entry.latencyAt=now;}
     room.set(uid,entry);
-    if(roomPresence.size>256){
-      for(const [id,members] of roomPresence){
-        if(Math.max(...[...members.values()].map(e=>e.at))<now-600000)roomPresence.delete(id);
-      }
-    }
+    roomPresence.delete(roomId);roomPresence.set(roomId,room);
+    // Hard cap, oldest first: presence is a cache, never worth OOM.
+    while(roomPresence.size>512)roomPresence.delete(roomPresence.keys().next().value);
   }
   function presenceAt(roomId,secret,uid){
     return Math.max(secret?.presence?.[uid]||0,roomPresence.get(roomId)?.get(uid)?.at||0);
@@ -276,12 +283,17 @@ function createService(db, clock=Date.now, notifications, options={}){
   // can never interleave on the in-memory state (the Firestore transaction
   // used to provide this; the lock replaces it for cached rooms and also
   // orders cache flushes against normal-path room operations).
+  const ROOM_QUEUE_CAP=48;
   function runLocked(roomId,fn){
-    const prior=roomQueues.get(roomId)||Promise.resolve();
-    const result=prior.catch(()=>{}).then(fn);
-    const tail=result.catch(()=>{});
-    roomQueues.set(roomId,tail);
-    tail.then(()=>{if(roomQueues.get(roomId)===tail)roomQueues.delete(roomId);});
+    const queue=roomQueues.get(roomId)||{tail:Promise.resolve(),depth:0};
+    // A flooded room rejects cheaply instead of queueing promises forever;
+    // other rooms keep their own locks and are unaffected.
+    if(queue.depth>=ROOM_QUEUE_CAP)fail('resource-exhausted','الغرفة مشغولة؛ أعد المحاولة');
+    queue.depth++;
+    const result=queue.tail.catch(()=>{}).then(fn);
+    queue.tail=result.catch(()=>{});
+    roomQueues.set(roomId,queue);
+    queue.tail.then(()=>{queue.depth--;if(!queue.depth&&roomQueues.get(roomId)===queue)roomQueues.delete(roomId);});
     return result;
   }
   async function checkpoint(entry,now){
@@ -301,15 +313,15 @@ function createService(db, clock=Date.now, notifications, options={}){
         tx.set(ref(`roomSecrets/${entry.id}`),{...entry.secret});
         if(roomWrite)tx.set(ref(`rooms/${entry.id}`),entry.r);
       });
-    }catch{
+    }catch(error){
       // The move already applied in memory; failing the player's request
       // would invite a retry against a newer revision. Stay dirty and let
       // the next operation retry the checkpoint.
-      stats.checkpointErrors=(stats.checkpointErrors||0)+1;
+      stats.checkpointErrors=(stats.checkpointErrors||0)+1;quota.noteError(error);
       return;
     }
     if(liveRooms.get(entry.id)!==entry)return;
-    entry.dirtyRoom=false;entry.dirtySecret=false;entry.lastCheckpointAt=now;
+    entry.dirtyRoom=false;entry.dirtySecret=false;entry.lastCheckpointAt=now;stats.lastCheckpointAt=now;
     stats.checkpoints=(stats.checkpoints||0)+1;
     stats.roomWrites+=roomWrite?2:1;
   }
@@ -342,7 +354,7 @@ function createService(db, clock=Date.now, notifications, options={}){
     const entry={id:roomId,r,secret,state,dirtyRoom:false,dirtySecret:false,
       // Legacy rooms have no checkpointAt: make the first dirty operation
       // checkpoint at once so the restore point is established.
-      lastCheckpointAt:secret.checkpointAt||now-CHECKPOINT_MS,lastAccess:now,busy:0};
+      lastCheckpointAt:secret.checkpointAt||now-quota.checkpointMs(),lastAccess:now,busy:0};
     liveRooms.set(roomId,entry);
     if(liveRooms.size>LIVE_ROOM_CAP){
       const idle=[...liveRooms.values()].filter(e=>e!==entry&&!e.busy)
@@ -901,7 +913,7 @@ function createService(db, clock=Date.now, notifications, options={}){
               entry.count++;
               if(entry.count>=10){entry.blockedUntil=now+30000;entry.count=0;entry.windowStart=now;}
               joinFailures.set(roomId,entry);
-              if(joinFailures.size>1024)for(const [id,value] of joinFailures)if(now-value.windowStart>=600000&&now>=value.blockedUntil)joinFailures.delete(id);
+              while(joinFailures.size>1024)joinFailures.delete(joinFailures.keys().next().value);
             }
             fail('permission-denied','رمز الغرفة أو كلمة المرور غير صحيحة');
           }
@@ -1132,7 +1144,7 @@ function createService(db, clock=Date.now, notifications, options={}){
   // Economy, gold, purchases, room creation, chat and admin-adjacent
   // operations keep their receipts.
   const receiptlessOps=new Set(['move','fillBots','readyRound','nextRound','leave','joinRoom','cancelFriend','removeFriend','quickMatch']);
-  async function execute(uid,input){
+  async function executeMain(uid,input){
     if(!id(uid))fail('unauthenticated','سجل دخولك أولًا');keys(input,['op','payload','requestId','protocolVersion']);if(input.protocolVersion!==VERSION)fail('upgrade-required',UPGRADE_MESSAGE);
     const op=str(input.op,1,32),d=input.payload??{},mutation=!readOps.has(op);if(mutation&&(!id(input.requestId)||input.requestId.length<16))fail('invalid-argument','معرّف عملية مطلوب');
     if(mutation)stats.mutations++;
@@ -1145,6 +1157,18 @@ function createService(db, clock=Date.now, notifications, options={}){
     if(rate.count>=180||(sensitive&&rate.sensitive>=12))fail('resource-exhausted','طلبات كثيرة؛ انتظر دقيقة');
     rate.count++;if(sensitive)rate.sensitive++;rateLimits.set(uid,rate);
     lastActivityAt=now;
+    // Batch 11 admission: new tables are the first thing sacrificed when
+    // the free budget or memory runs low; live matches, polls, moves and
+    // economy settlement are never blocked by this gate. Rejection here
+    // costs no Firestore read or write.
+    if(op==='createRoom'||op==='quickMatch'){
+      if(!quota.newRoomsAllowed())
+        fail('quota-exhausted','إنشاء غرف جديدة متوقف مؤقتًا لحماية الحصة المجانية؛ المباريات الجارية تكمل، حاول لاحقًا');
+      if(process.memoryUsage().rss>430*1048576)
+        fail('resource-exhausted','الخادم تحت ضغط؛ حاول بعد قليل');
+      if(creationWindow.minute!==window)creationWindow={minute:window,count:0};
+      if(++creationWindow.count>120)fail('resource-exhausted','غرف جديدة كثيرة الآن؛ حاول بعد دقيقة');
+    }
     // Batch 10 routing: playing-room operations run on the in-memory entry
     // under a per-room lock; every other room operation first checkpoints
     // and evicts the entry, then runs the normal Firestore transaction, so
@@ -1191,6 +1215,18 @@ function createService(db, clock=Date.now, notifications, options={}){
     }
     return result;
   }
+  async function execute(uid,input){
+    const uidKey=typeof uid==='string'?uid:'';
+    const inFlight=userInFlight.get(uidKey)||0;
+    if(inFlight>=24)fail('resource-exhausted','طلبات متزامنة كثيرة؛ انتظر قليلًا');
+    userInFlight.set(uidKey,inFlight+1);
+    try{return await executeMain(uid,input);}
+    catch(error){quota.noteError(error);throw error;}
+    finally{
+      const left=(userInFlight.get(uidKey)||1)-1;
+      if(left>0)userInFlight.set(uidKey,left);else userInFlight.delete(uidKey);
+    }
+  }
   async function executeLive(uid,input,op,d,entry){
     entry.busy++;
     try{
@@ -1204,19 +1240,45 @@ function createService(db, clock=Date.now, notifications, options={}){
       // are rare); move/ready keep the account-deletion check. Polls read
       // nothing from Firestore at all while the room is live.
       let receipt=null,fingerprint=null;
+      // Deletion state is cached 60s per player: a move used to cost one
+      // Firestore read for this check alone. Self/admin deletion in this
+      // process also invalidates the auth token, so the cache cannot keep
+      // a deleted account playing beyond its token's own revocation.
+      const deletionKnown=deletionCache.get(uid);
+      const checkDeletion=async()=>{
+        if(deletionKnown&&clock()<deletionKnown.until){
+          if(deletionKnown.deleting)fail('permission-denied','الحساب قيد الحذف');
+          return;
+        }
+        try{
+          const deletion=await ref(`accountDeletions/${uid}`).get();
+          if(deletionCache.size>=1024)deletionCache.delete(deletionCache.keys().next().value);
+          deletionCache.set(uid,{deleting:deletion.exists,until:clock()+60000});
+          if(deletion.exists)fail('permission-denied','الحساب قيد الحذف');
+        }catch(error){
+          if(error?.code==='permission-denied')throw error;
+          // Firestore outage/quota: a live match keeps playing from
+          // memory instead of freezing every table at once.
+          quota.noteError(error);
+        }
+      };
       if(op==='chat'){
         receipt=ref(`operations/${hash(`${uid}:${input.requestId}`)}`);
         fingerprint=hash(JSON.stringify({op,d}));
-        const [previous,deletion]=await Promise.all([receipt.get(),ref(`accountDeletions/${uid}`).get()]);
-        if(deletion.exists)fail('permission-denied','الحساب قيد الحذف');
-        if(previous.exists){
-          if(previous.data().fingerprint!==fingerprint)fail('invalid-argument','معرّف عملية مستخدم');
-          return JSON.parse(previous.data().result);
+        try{
+          const [previous]=await Promise.all([receipt.get(),checkDeletion()]);
+          if(previous.exists){
+            if(previous.data().fingerprint!==fingerprint)fail('invalid-argument','معرّف عملية مستخدم');
+            return JSON.parse(previous.data().result);
+          }
+        }catch(error){
+          if(error?.code==='permission-denied'||error?.code==='invalid-argument')throw error;
+          // No receipt during an outage: chat rides the room checkpoint
+          // instead; a retry after a lost response may duplicate one
+          // message, which beats silencing the table.
+          quota.noteError(error);receipt=null;
         }
-      }else if(op!=='poll'){
-        const deletion=await ref(`accountDeletions/${uid}`).get();
-        if(deletion.exists)fail('permission-denied','الحساب قيد الحذف');
-      }
+      }else if(op!=='poll')await checkDeletion();
       const snapshot={r:clone(entry.r),secret:clone(entry.secret),state:clone(entry.state),
         dirtyRoom:entry.dirtyRoom,dirtySecret:entry.dirtySecret,lastCheckpointAt:entry.lastCheckpointAt};
       const preRound=entry.state.round,prePhase=entry.state.phase;
@@ -1230,7 +1292,16 @@ function createService(db, clock=Date.now, notifications, options={}){
           // Economy settlement or another document is involved: checkpoint
           // the pre-operation state, evict, and replay on Firestore.
           await evictLive(entry,clock());
-          return executeNormal(uid,input,op,d,now,op!=='poll');
+          try{return await executeNormal(uid,input,op,d,now,op!=='poll');}
+          catch(error){
+            quota.noteError(error);
+            // Quota/outage during settlement: keep the finished match in
+            // memory so the next poll retries settlement instead of
+            // losing everything since the last checkpoint. The failed
+            // transaction was atomic, so nothing was paid twice.
+            if(!liveRooms.has(entry.id))liveRooms.set(entry.id,entry);
+            throw error;
+          }
         }
         throw e;
       }
@@ -1238,10 +1309,10 @@ function createService(db, clock=Date.now, notifications, options={}){
       const boundary=entry.state.round!==preRound||
         (entry.state.phase==='round_end'&&prePhase!=='round_end');
       if((entry.dirtyRoom||entry.dirtySecret)&&
-          (boundary||clock()-entry.lastCheckpointAt>=CHECKPOINT_MS))
+          (boundary||clock()-entry.lastCheckpointAt>=quota.checkpointMs()))
         await checkpoint(entry,clock());
-      if(receipt)await receipt.set({uid,fingerprint,result:JSON.stringify(result),
-        expiresAt:stamp(now+24*HOUR)});
+      if(receipt)try{await receipt.set({uid,fingerprint,result:JSON.stringify(result),
+        expiresAt:stamp(now+24*HOUR)});}catch(error){quota.noteError(error);}
       pollCache.delete(entry.id);
       return result;
     }finally{entry.busy--;}
@@ -1328,7 +1399,17 @@ function createService(db, clock=Date.now, notifications, options={}){
   execute.stats=stats;
   // Diagnostics stay in process memory: they describe cost, never user data.
   execute.diagnostics=()=>({pollCache:pollCache.size,rateLimits:rateLimits.size,
-    roomPresence:roomPresence.size,liveRooms:liveRooms.size,stats:{...stats}});
+    roomPresence:roomPresence.size,liveRooms:liveRooms.size,
+    roomQueues:roomQueues.size,userInFlight:userInFlight.size,
+    lastCheckpointAt:stats.lastCheckpointAt||0,quota:quota.snapshot(),stats:{...stats}});
+  execute.quota=quota;
+  // Deploy/restart path: checkpoint every live room before exit so a
+  // Render redeploy mid-match loses nothing, then persist the budget.
+  execute.flushLive=async()=>{
+    const now=clock();
+    await Promise.allSettled([...liveRooms.values()].map(entry=>checkpoint(entry,now)));
+    await quota.persist(true);
+  };
   return execute;
 }
 async function removeExpired(db,ref,cutoff){

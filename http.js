@@ -12,9 +12,9 @@ async function body(req){
   for await(const chunk of req){size+=chunk.length;if(size>8192)throw new AppError('invalid-argument','الطلب أكبر من المسموح');chunks.push(chunk);}
   try{const value=JSON.parse(Buffer.concat(chunks).toString('utf8'));if(!value||typeof value!=='object'||Array.isArray(value))throw Error();return value;}catch{throw new AppError('invalid-argument','JSON غير صالح');}
 }
-function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,projectId,production=true,webOrigins=[],maintenance,notifications,preAuthLimit=1500,authLimit=6000,tokenCacheMs=45000,tokenCacheMax=512}){
+function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,projectId,production=true,webOrigins=[],maintenance,notifications,quota,preAuthLimit=1500,authLimit=24000,tokenCacheMs=45000,tokenCacheMax=512}){
   const authDomain=projectId?`${projectId}.firebaseapp.com`:'';
-  const start=Date.now(),metrics={requests:0,errors:0,inFlight:0,authShared:0,authCached:0};let window=0,preAuthAttempts=0,authAttempts=0;
+  const start=Date.now(),metrics={requests:0,errors:0,inFlight:0,authShared:0,authCached:0,recentErrors:[]};let window=0,preAuthAttempts=0,authAttempts=0;
   // Separate budgets: an unauthenticated flood exhausts only the pre-auth
   // budget, never the authenticated players' budget. No per-IP limit: behind
   // Render's proxy the client IP cannot be proven from X-Forwarded-For here,
@@ -40,6 +40,7 @@ function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,project
     if(cached&&cached.until>Date.now()){metrics.authCached++;return cached.claims;}
     if(cached)tokenCache.delete(key);
     if(verifying.has(key)){metrics.authShared++;return verifying.get(key);}
+    quota?.add('authVerifies',1);
     const pending=auth.verifyIdToken(token,true).then(claims=>{
       const now=Date.now();
       if(tokenCache.size>=cacheMax)for(const [k,entry] of tokenCache)if(entry.until<=now)tokenCache.delete(k);
@@ -56,7 +57,7 @@ function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,project
   async function adminSession(req){
     const cookie=(req.headers.cookie||'').split(';').map(v=>v.trim()).find(v=>v.startsWith('tarneeb_admin='))?.slice(14);
     if(!cookie)throw new AppError('unauthenticated','سجل الدخول');
-    let claims;try{claims=await auth.verifySessionCookie(cookie,true);}catch{throw new AppError('unauthenticated','انتهت جلسة الإدارة');}
+    quota?.add('authVerifies',1);let claims;try{claims=await auth.verifySessionCookie(cookie,true);}catch{throw new AppError('unauthenticated','انتهت جلسة الإدارة');}
     if(!adminUids.has(claims.uid))throw new AppError('permission-denied','غير مصرح لك بالإدارة');return claims;
   }
   const server=http.createServer({maxHeaderSize:16384},async(req,res)=>{
@@ -68,7 +69,16 @@ function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,project
     if(req.method==='GET'&&route.pathname==='/health'){
       const state=maintenance?.snapshot();
       const cleanup=state&&{lastRun:state.lastRun,state:state.running?'running':state.errors?'degraded':state.lastRun?'ok':'starting'};
-      json(res,200,{status:'ok',protocolVersion:VERSION,minProtocolVersion:VERSION,buildId:process.env.RENDER_GIT_COMMIT||'',cleanup});
+      const diag=execute.diagnostics?.()||{},budget=quota?.snapshot();
+      json(res,200,{status:budget&&budget.level==='exhausted'?'degraded':'ok',
+        protocolVersion:VERSION,minProtocolVersion:VERSION,
+        buildId:process.env.RENDER_GIT_COMMIT||'',cleanup,
+        uptimeSeconds:Math.floor((Date.now()-start)/1000),
+        memoryMB:Math.round(process.memoryUsage().rss/1048576),
+        liveRooms:diag.liveRooms||0,inFlight:metrics.inFlight,
+        lastCheckpointAt:diag.lastCheckpointAt||0,
+        quota:budget?{level:budget.level,percent:budget.percent,
+          newRoomsAllowed:budget.newRoomsAllowed}:undefined});
       return;
     }
     if(route.pathname==='/online'&&req.headers.origin){
@@ -88,7 +98,7 @@ function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,project
     // Reserve concurrency for credentialed requests: slow unauthenticated
     // connections can hold at most 16 of 48 slots.
     const credentialed=/^Bearer /.test(req.headers.authorization||'')||(req.headers.cookie||'').includes('tarneeb_admin=');
-    if(metrics.inFlight>=(credentialed?48:16)){json(res,503,{error:{status:'UNAVAILABLE',message:'الخادم مشغول؛ أعد المحاولة'}});return;}
+    if(metrics.inFlight>=(credentialed?64:16)){json(res,503,{error:{status:'UNAVAILABLE',message:'الخادم مشغول؛ أعد المحاولة'}});return;}
     metrics.inFlight++;
     let holdingSlot=true;
     try{
@@ -98,7 +108,7 @@ function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,project
       if(req.method==='POST'&&route.pathname==='/admin/session'){
         charge('preAuth');
         const input=await body(req);if(typeof input.idToken!=='string'||input.idToken.length>7000)throw new AppError('invalid-argument','جلسة غير صالحة');
-        let claims;try{claims=await auth.verifyIdToken(input.idToken,true);}catch{throw new AppError('unauthenticated','الدخول غير صالح');}
+        quota?.add('authVerifies',1);let claims;try{claims=await auth.verifyIdToken(input.idToken,true);}catch{throw new AppError('unauthenticated','الدخول غير صالح');}
         if(!adminUids.has(claims.uid))throw new AppError('permission-denied','الحساب غير مسجل كمسؤول');
         if(!Number.isFinite(claims.auth_time)||Date.now()/1000-claims.auth_time>300)throw new AppError('unauthenticated','سجل الدخول مجددًا');
         const cookie=await auth.createSessionCookie(input.idToken,{expiresIn:8*3600000});
@@ -148,10 +158,13 @@ function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,project
     }catch(err){
       metrics.errors++;const known=err instanceof AppError;
       // Never return SDK internals, credentials, hands or request bodies to the caller.
-      const quota=!known&&(err.code===8||err.code==='RESOURCE_EXHAUSTED');
-      const code=known?err.code:quota?'quota-exhausted':'unavailable';
-      if(quota)res.setHeader('Retry-After','60');
-      json(res,statusCodes[code]||503,{error:{status:code.replaceAll('-','_').toUpperCase(),code,message:known?err.message:quota?'بلغت قاعدة البيانات حد الاستخدام مؤقتًا؛ يمكنك اللعب دون اتصال':'الخدمة غير متاحة مؤقتًا؛ حاول مجددًا'}});
+      const quotaError=!known&&(err.code===8||err.code==='RESOURCE_EXHAUSTED');
+      const code=known?err.code:quotaError?'quota-exhausted':'unavailable';
+      if(quotaError)res.setHeader('Retry-After','60');
+      json(res,statusCodes[code]||503,{error:{status:code.replaceAll('-','_').toUpperCase(),code,message:known?err.message:quotaError?'بلغت قاعدة البيانات حد الاستخدام مؤقتًا؛ يمكنك اللعب دون اتصال':'الخدمة غير متاحة مؤقتًا؛ حاول مجددًا'}});
+      quota?.noteError(err);
+      metrics.recentErrors.push({at:Date.now(),code:String(code).slice(0,40),status:statusCodes[code]||503});
+      if(metrics.recentErrors.length>20)metrics.recentErrors.shift();
       if(!known)console.error(JSON.stringify({event:'request_failed',code:String(err.code||'internal').slice(0,80)}));
     }finally{if(holdingSlot)metrics.inFlight--;}
   });

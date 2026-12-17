@@ -21,7 +21,7 @@ const rawAuditDays = Number(process.env.AUDIT_RETENTION_DAYS);
 const AUDIT_RETENTION_DAYS = Number.isFinite(rawAuditDays) && rawAuditDays >= 0 ? rawAuditDays : 180;
 const AUDIT_RETENTION_MS = AUDIT_RETENTION_DAYS*86400000;
 
-function createMaintenance(db, auth, invalidateRoom, activityAt, invalidateTokens) {
+function createMaintenance(db, auth, invalidateRoom, activityAt, invalidateTokens, quota) {
   const state = {running:false, lastRun:0, removed:0, accounts:0, audit:0, errors:0, skippedIdleCycles:0,
     intervalSeconds:INTERVAL_MS/1000, expirySeconds:EXPIRY_INTERVAL_MS/1000, auditRetentionDays:AUDIT_RETENTION_DAYS};
   let nextExpirySweep = 0, nextAuditSweep = 0, rerun = false, forceNext = false;
@@ -29,7 +29,7 @@ function createMaintenance(db, auth, invalidateRoom, activityAt, invalidateToken
   const snapshot = () => ({...state,nextRunAt:state.lastRun?state.lastRun+INTERVAL_MS:0,nextExpiryAt:nextExpirySweep,nextAuditAt:AUDIT_RETENTION_MS?nextAuditSweep:0});
 
   function failure(error) {
-    state.errors++;
+    state.errors++;quota?.noteError(error);
     console.error(JSON.stringify({event:'cleanup_failed',code:String(error.code||'internal').slice(0,80)}));
   }
   async function sweep(query, remove, counter='removed') {
@@ -77,7 +77,13 @@ function createMaintenance(db, auth, invalidateRoom, activityAt, invalidateToken
           } catch (retryError) { failure(retryError); }
         }
       }
-      if(now.toMillis()>=nextExpirySweep){
+      // Batch 11: expiry/audit/stale sweeps are deferrable; account
+      // deletion is not. At conserve+ the sweeps wait for a new quota day
+      // instead of competing with live matches for the last writes.
+      const quotaLevel=quota?.level()||'normal';
+      const deferSweeps=quotaLevel==='conserve'||quotaLevel==='critical'||quotaLevel==='exhausted';
+      state.quotaLevel=quotaLevel;state.sweepsDeferred=deferSweeps;
+      if(!deferSweeps&&now.toMillis()>=nextExpirySweep){
         let backlog=false;
         for (const name of EXPIRING) {
           const count=await sweep(db.collection(name).where('expiresAt','<=',now),async doc=>{
@@ -90,7 +96,7 @@ function createMaintenance(db, auth, invalidateRoom, activityAt, invalidateToken
         nextExpirySweep=now.toMillis()+(backlog?INTERVAL_MS:EXPIRY_INTERVAL_MS);
         pendingWork=pendingWork||backlog;
       }
-      if(AUDIT_RETENTION_MS && now.toMillis()>=nextAuditSweep){
+      if(!deferSweeps&&AUDIT_RETENTION_MS && now.toMillis()>=nextAuditSweep){
         const count=await sweep(db.collection('adminAudit').where('createdAt','<=',Timestamp.fromMillis(now.toMillis()-AUDIT_RETENTION_MS)),
           async doc=>{await doc.ref.delete();return true;},'audit');
         nextAuditSweep=now.toMillis()+(count===80?INTERVAL_MS:24*3600000);
@@ -99,7 +105,7 @@ function createMaintenance(db, auth, invalidateRoom, activityAt, invalidateToken
       const playingCutoff = now.toMillis()-ABANDONED_PLAYING_MS;
       const stale = db.collection('rooms').where('protocolVersion','in',[2,VERSION])
         .where('updatedAt','<=',cutoff).orderBy('updatedAt','desc');
-      await sweep(stale, async doc => {
+      if(!deferSweeps)await sweep(stale, async doc => {
         const removed=await db.runTransaction(async tx => {
           const room = (await tx.get(doc.ref)).data();
           if (!room || room.updatedAt.toMillis()>cutoff.toMillis()) return false;

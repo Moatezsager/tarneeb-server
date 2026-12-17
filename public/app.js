@@ -245,11 +245,19 @@ function renderMetrics(status){
     grid.append(box);
   }
   const cache=status.diagnostics||{};
+  const quota=cache.quota;
+  const quotaLevels={normal:'طبيعي',warn:'تنبيه: تجاوز 70٪ من الحصة التقديرية',
+    conserve:'توفير: حفظ أبطأ وتنظيف مؤجل',critical:'حرج: إنشاء غرف جديدة متوقف',
+    exhausted:'نفدت الحصة التقديرية اليوم؛ المباريات الجارية تكمل'};
   $('resource-status').textContent=[
-    'ذاكرة استطلاع '+number.format(cache.pollCache||0)+' غرفة',
-    'مفاتيح حد '+number.format(cache.rateLimits||0),
+    'غرف حية '+number.format(cache.liveRooms||0),
+    quota?('حصة اليوم التقديرية '+number.format(quota.percent)+'٪ ('+(quotaLevels[quota.level]||quota.level)+')'
+      +' · كتابات '+number.format(quota.today.writes)+'/'+number.format(quota.limits.writes)
+      +' · قراءات '+number.format(quota.today.reads)+'/'+number.format(quota.limits.reads)
+      +' · حذف '+number.format(quota.today.deletes)+'/'+number.format(quota.limits.deletes)
+      +' · تحقق دخول '+number.format(quota.today.authVerifies)
+      +' · شهر كتابات '+number.format(quota.thisMonth.writes)):'حصة غير متاحة',
     'عمليات '+number.format(stats.mutations||0),
-    'لقطات '+number.format(snapshots),
     'Node '+(status.node||'—'),
   ].join(' · ');
   if(status.uid){actorId=status.uid;$('actor').hidden=false;$('actor').textContent='المسؤول '+status.uid.slice(0,12);$('actor').title=status.uid;}
