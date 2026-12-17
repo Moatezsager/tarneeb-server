@@ -138,12 +138,12 @@ test('block hides profile/search, stops requests and invites, bars the blocker r
   await assert.rejects(h.call('guest','requestFriend',{toUid:'host'}),e=>e.message==='لا يمكنك إرسال طلب لهذا اللاعب');
   const created=await h.call('host','createRoom',{mode:'FFA',target:31,difficulty:1,isPublic:true,password:''});
   await assert.rejects(h.call('host','invite',{roomId:created.room._id,toUid:'guest'}),e=>e.message==='الدعوة غير متاحة');
-  await assert.rejects(h.call('guest','joinRoom',{code:created.room.code,password:''}),e=>e.message==='لا يمكنك دخول هذه الغرفة');
+  await assert.rejects(h.call('guest','joinRoom',{code:created.room.code,password:''}),e=>e.message==='حظرك أحد أعضاء الغرفة');
   assert.deepEqual(await h.call('host','unblock',{toUid:'guest'}),{status:'unblocked'});
   await h.call('guest','joinRoom',{code:created.room.code,password:''});
   // Joiner who blocked a seated member cannot enter either (own list, no extra read).
   await h.call('third','block',{toUid:'guest'});
-  await assert.rejects(h.call('third','joinRoom',{code:created.room.code,password:''}),e=>e.message==='لا يمكنك دخول هذه الغرفة');
+  await assert.rejects(h.call('third','joinRoom',{code:created.room.code,password:''}),e=>e.message==='حظرك أحد أعضاء الغرفة');
   await h.call('third','unblock',{toUid:'guest'});
   await h.call('third','joinRoom',{code:created.room.code,password:''});
 });

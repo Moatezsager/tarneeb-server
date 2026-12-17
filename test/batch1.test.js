@@ -175,7 +175,7 @@ test('receiptless operations repeat safely and write no receipt',async()=>{
   assert.equal(receipts(),beforeMove,'leave repeats safely without a receipt');
 });
 
-test('room password minimum, per-room join cooldown, member bypass',async()=>{
+test('room password minimum at create; code alone admits (batch 18)',async()=>{
   const db=fakeDb();seedUser(db,'host');seedUser(db,'guest');
   let now=3000000;
   const api=createService(db,()=>now);
@@ -184,19 +184,14 @@ test('room password minimum, per-room join cooldown, member bypass',async()=>{
     call('host','createRoom',{mode:'FFA',target:31,difficulty:1,isPublic:true,password:'abc'}),
     e=>e.code==='invalid-argument');
   const created=await call('host','createRoom',{mode:'FFA',target:31,difficulty:1,isPublic:true,password:'abcd'});
-  for(let i=0;i<10;i++){
-    await assert.rejects(call('guest','joinRoom',{code:created.room.code,password:'wrong'}),
-      e=>e.code==='permission-denied');
-  }
-  await assert.rejects(call('guest','joinRoom',{code:created.room.code,password:'abcd'}),
-    e=>e.code==='resource-exhausted','cooldown after 10 failures');
-  // The host is already a member: rejoining bypasses the cooldown.
+  // The invite code is the credential now: a wrong legacy password field
+  // no longer bars entry, and roomId alone cannot enter a locked room.
+  await assert.rejects(call('guest','joinRoom',{roomId:created.room._id}),
+    e=>e.code==='permission-denied');
+  const joined=await call('guest','joinRoom',{code:created.room.code,password:'wrong'});
+  assert.equal(joined.room.players.length,2);
   const rejoined=await call('host','joinRoom',{code:created.room.code,password:'wrong'});
   assert.equal(rejoined.room._id,created.room._id);
-  // After the cooldown the correct password works again.
-  now+=31000;
-  const joined=await call('guest','joinRoom',{code:created.room.code,password:'abcd'});
-  assert.equal(joined.room.players.length,2);
 });
 
 test('unauthenticated flood cannot exhaust the authenticated budget or static files',async t=>{

@@ -44,7 +44,7 @@ test('atomic profiles, social graph, invitations, room seats, server turns, retr
   const created=await call('host','createRoom',params,createId),roomId=created.room._id,code=created.room.code;
   assert.deepEqual(await call('host','createRoom',params,createId),created);assert.equal((await db.collection('rooms').get()).size,1);
   await reject(call('host','createRoom',{...params,target:61},createId),'invalid-argument');
-  await reject(call('guest','joinRoom',{code,password:'wrong'}),'permission-denied');
+  await reject(call('guest','joinRoom',{roomId}),'permission-denied'); // batch 18: private/locked needs the code, roomId is not enough
   await reject(call('third','invite',{roomId,toUid:'guest'}),'permission-denied');
   await call('host','invite',{roomId,toUid:'guest'});const invite=(await call('guest','invites')).items[0];assert.equal(invite.roomId,roomId);
   assert.deepEqual(notifications.wait('guest','',signal).events.map(event=>event.kind),['requests','invites']);

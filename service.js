@@ -1,6 +1,6 @@
 'use strict';
 const {react:botReact}=require('./bot-reactions');
-const {randomBytes,randomInt,scrypt,timingSafeEqual,createHash} = require('node:crypto');
+const {randomBytes,randomInt,scrypt,createHash} = require('node:crypto');
 const {promisify} = require('node:util');
 const {Timestamp} = require('firebase-admin/firestore');
 const {AppError:HttpsError} = require('./errors');
@@ -78,9 +78,16 @@ function player(p,index){return {uid:p.uid,name:p.name,avatar:p.avatar,...cosmet
 // into any profile/room view, only returned by the owner's blockedList op.
 const blockedIds=p=>(Array.isArray(p?.blocked)?p.blocked:[]).map(b=>typeof b==='string'?b:b?.uid).filter(Boolean);
 const hasBlocked=(p,other)=>blockedIds(p).includes(other);
+// Batch 18 invite code: the 6-char code alone is the full credential for
+// locked/private rooms, so it never rides a public view. publicRoom strips
+// it; only reply() (members only, it refuses non-players) adds it back.
+// Admin views and a pending invite to a friend carry it deliberately.
+const CODE_FAIL='رمز الغرفة غير صحيح أو منتهٍ';
+const normalizeRoomCode=x=>typeof x==='string'?x.replace(/[\s-]+/g,'').toUpperCase():'';
+const validRoomCode=x=>/^[A-Z2-9]{6}$/.test(x);
 // joinable/full count humans only: a waiting room filled with bots still
 // accepts a human who replaces a bot seat, exactly as joinRoom allows.
-function publicRoom(r){const {secret,gameState,chatCooldown,chat,botReaction,memberUids,kickedUids,rematchVotes,rematchUntil,progressionByUid,...data}=r;const humans=(r.players||[]).length;return {...data,tableSkin:tableSkinOf(r.tableSkin),pace:r.pace==='fast'?'fast':'normal',quickMatch:r.quickMatch===true,quickStartAt:r.quickStartAt?.toMillis?.()||0,full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
+function publicRoom(r){const {secret,code,gameState,chatCooldown,chat,botReaction,memberUids,kickedUids,rematchVotes,rematchUntil,progressionByUid,...data}=r;const humans=(r.players||[]).length;return {...data,tableSkin:tableSkinOf(r.tableSkin),pace:r.pace==='fast'?'fast':'normal',quickMatch:r.quickMatch===true,quickStartAt:r.quickStartAt?.toMillis?.()||0,full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
 // Room pace (batch 4): optional createRoom field, protocol 3 unchanged.
 // Rooms created before it (and old clients) have no pace and stay normal.
 // Fast shortens presentation/bot/collect waits most and the human turn to
@@ -223,7 +230,7 @@ function reply(room,state,uid,now){
     delete view.history;delete view.played;delete view.round_start_scores;delete view.idleStreak;
     if(room.status==='finished'){view.hand=[];view.legal=[];view.available_bids=[];}}
   if(state?.phase==='round_end'&&state.winner<0){view.ready_seats=readySeats(state,room);delete view.readyUids;}
-  const out={room:{...publicRoom(room),chat:(room.chat||[]).filter(message=>!message.bot||now-message.at<=10000)},view,serverTime:now};
+  const out={room:{...publicRoom(room),code:room.code,chat:(room.chat||[]).filter(message=>!message.bot||now-message.at<=10000)},view,serverTime:now};
   if(room.status==='finished'){
     // Only the seat owner's own progression, never the whole map.
     if(room.progressionByUid?.[uid])view.progression={...room.progressionByUid[uid]};
@@ -292,7 +299,19 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
   // 2.5 minutes per room so maintenance never deletes a live room. The
   // persisted secret.presence remains a restart fallback via Math.max.
   const roomPresence=new Map(); // roomId -> Map(uid -> {at,latencyMs,latencyAt})
-  const joinFailures=new Map(); // roomId -> {count,windowStart,blockedUntil}
+  // Batch 18 code guessing: per-player failed code attempts in memory only
+  // (zero Firestore writes). 8 failures in 10 minutes cool the player down
+  // for 5 minutes; a successful code join clears the entry. Resets on
+  // restart, like rateLimits above.
+  const codeGuesses=new Map(); // uid -> {times:[],blockedUntil}
+  function noteCodeFailure(uid,now){
+    let entry=codeGuesses.get(uid);
+    if(!entry){entry={times:[],blockedUntil:0};codeGuesses.set(uid,entry);
+      while(codeGuesses.size>10000)codeGuesses.delete(codeGuesses.keys().next().value);}
+    entry.times=entry.times.filter(at=>now-at<600000);
+    entry.times.push(now);
+    if(entry.times.length>=8){entry.blockedUntil=now+300000;entry.times=[];}
+  }
   // Live playing rooms (batch 10): entry {id,r,secret,state,dirtyRoom,
   // dirtySecret,lastCheckpointAt,lastAccess,busy}. Single Render instance,
   // same assumption as rateLimits/presence above; a second instance would
@@ -599,7 +618,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       r.progressionByUid=progressionByUid;
       const result=reply(r,state,r.players[0].uid,now);
       result.room.chat=[];
-      delete result.room.rematchVotes;delete result.room.rematchUntil;delete result.room.rematchOpen;
+      delete result.room.rematchVotes;delete result.room.rematchUntil;delete result.room.rematchOpen;delete result.room.code;
       delete result.view.progression;
       // participantSeats lets a returning leaver read their own result and
       // progression after the room itself is deleted; neither map is ever
@@ -961,7 +980,12 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       return {reported:true};
     }
     if(op==='listRooms'){
-      keys(d,['cursor']);let q=db.collection('rooms').where('protocolVersion','==',VERSION).where('status','==','waiting').where('isPublic','==',true).orderBy('__name__');if(d.cursor){if(!id(d.cursor))fail('invalid-argument','صفحة غير صالحة');q=q.startAfter(d.cursor);}const rooms=await tx.get(q.limit(20));return {items:rooms.docs.filter(x=>x.data().expiresAt.toMillis()>now).map(x=>publicRoom(x.data())),cursor:rooms.size===20?rooms.docs.at(-1).id:''};
+      keys(d,['cursor']);let q=db.collection('rooms').where('protocolVersion','==',VERSION).where('status','==','waiting').where('isPublic','==',true).orderBy('__name__');if(d.cursor){if(!id(d.cursor))fail('invalid-argument','صفحة غير صالحة');q=q.startAfter(d.cursor);}const rooms=await tx.get(q.limit(20));return {items:rooms.docs.filter(x=>x.data().expiresAt.toMillis()>now).map(x=>{const item=publicRoom(x.data());
+        // _id is v3_<code>: a locked room listed with its _id would leak
+        // the invite code, so locked entries carry no id and the client
+        // asks for the code instead. Unlocked rooms keep _id for the
+        // one-tap roomId join.
+        if(item.locked)item._id='';return item;}),cursor:rooms.size===20?rooms.docs.at(-1).id:''};
     }
     if(op==='activeRoom'){
       keys(d,[]);const a=await tx.get(ref(`activeRooms/${uid}`));if(!a.exists)return {roomId:''};const r=await tx.get(ref(`rooms/${a.data().roomId}`));return {roomId:r.exists&&r.data().protocolVersion===VERSION&&r.data().memberUids.includes(uid)&&r.data().expiresAt.toMillis()>now?r.id:''};
@@ -1075,13 +1099,33 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       return {status:'cancelled'};
     }
     if(op==='joinRoom'||op==='answerInvite'){
-      keys(d,op==='joinRoom'?['code','password']:['inviteId','accept']);let invitation=null;
-      let roomId;
+      // Batch 18: {code} alone is full admission, locked/private included;
+      // a legacy password field is accepted and ignored. {roomId} alone
+      // (the room-list join button, now that the list hides codes) admits
+      // only to a public unlocked room. An accepted invite is unchanged.
+      keys(d,op==='joinRoom'?['code','password','roomId']:['inviteId','accept']);let invitation=null;
+      let roomId,viaCode=false,viaRoomId=false;
       if(op==='answerInvite'){
         if(!id(d.inviteId)||typeof d.accept!=='boolean')fail('invalid-argument','دعوة غير صالحة');const i=await tx.get(ref(`roomInvites/${d.inviteId}`));invitation=i.data();if(!invitation||invitation.toUid!==uid||invitation.status!=='pending'||invitation.expiresAt.toMillis()<=now)fail('failed-precondition','الدعوة غير متاحة أو انتهت');
         if(!d.accept){tx.delete(i.ref);return {status:'rejected'};}roomId=invitation.roomId;
-      }else {const code=str(d.code,6,6).toUpperCase();if(!/^[A-Z2-9]{6}$/.test(code))fail('invalid-argument','رمز غير صالح');roomId=`v${VERSION}_${code}`;}
-      const [r,secret,state]=await roomData(tx,roomId),me=await profile(tx,uid),active=await tx.get(ref(`activeRooms/${uid}`));
+      }else if(normalizeRoomCode(d.code)){
+        const code=normalizeRoomCode(d.code);
+        if(!validRoomCode(code))fail('invalid-argument',CODE_FAIL);
+        viaCode=true;roomId=`v${VERSION}_${code}`;
+      }else if(d.roomId!==undefined){
+        if(!id(d.roomId))fail('invalid-argument','غرفة غير صالحة');
+        viaRoomId=true;roomId=d.roomId;
+      }else fail('invalid-argument','أدخل رمز الغرفة');
+      let roomEntry;
+      try{roomEntry=await roomData(tx,roomId);}
+      catch(error){
+        // Wrong, expired and legacy codes read the same to a guesser.
+        if(viaCode&&error?.code==='not-found')fail('not-found',CODE_FAIL);
+        throw error;
+      }
+      const [r,secret,state]=roomEntry,me=await profile(tx,uid),active=await tx.get(ref(`activeRooms/${uid}`));
+      if(viaRoomId&&(r.isPublic!==true||r.locked))
+        fail('permission-denied','هذه الغرفة تحتاج رمز الدعوة');
       if(r.status==='finished'||state?.winner>=0)fail('failed-precondition','انتهت المباراة');
       let finishedOld=null;
       if(active.exists&&active.data().roomId!==roomId){const old=await tx.get(ref(`rooms/${active.data().roomId}`));if(old.exists&&old.data().protocolVersion===VERSION&&old.data().memberUids.includes(uid)&&old.data().expiresAt.toMillis()>now){if(old.data().status!=='finished')fail('failed-precondition','غادر غرفتك الحالية أولًا');finishedOld=old.data();}}
@@ -1096,31 +1140,12 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
         // one getAll, only on a non-member join to a joinable room.
         // Blocking someone mid-match never kicks or breaks the match:
         // this check only gates entry.
-        if(r.memberUids.some(member=>hasBlocked(me,member)))fail('permission-denied','لا يمكنك دخول هذه الغرفة');
-        if(r.status!=='waiting'||r.players.length>=4)fail('failed-precondition','الغرفة ممتلئة أو بدأت المباراة');
+        if(r.memberUids.some(member=>hasBlocked(me,member)))fail('permission-denied','حظرك أحد أعضاء الغرفة');
+        if(r.status==='playing')fail('failed-precondition','بدأت المباراة');
+        if(r.status!=='waiting')fail('failed-precondition','انتهت المباراة');
+        if(r.players.length>=4)fail('failed-precondition','الغرفة ممتلئة');
         const members=await tx.getAll(...r.memberUids.map(member=>ref(`users/${member}`)));
-        if(members.some(doc=>doc.exists&&hasBlocked(doc.data(),uid)))fail('permission-denied','لا يمكنك دخول هذه الغرفة');
-        if(!invitation&&secret.passwordHash){
-          // Per-room cooldown after repeated failures, in memory; members
-          // rejoining and invited friends never reach this check.
-          const failures=joinFailures.get(roomId);
-          if(failures&&now<failures.blockedUntil)fail('resource-exhausted','محاولات كثيرة على هذه الغرفة؛ انتظر قليلًا');
-          const password=str(d.password??'',0,64);
-          const attempt=prepared?.roomId===roomId&&prepared.salt===secret.salt&&prepared.expected===secret.passwordHash
-            ?prepared.attempt:await passwordHash(password,secret.salt);
-          if(!timingSafeEqual(Buffer.from(attempt,'hex'),Buffer.from(secret.passwordHash,'hex'))){
-            if(prepared&&!prepared.counted){
-              prepared.counted=true;
-              const entry=failures&&now-failures.windowStart<600000?failures:{count:0,windowStart:now,blockedUntil:0};
-              entry.count++;
-              if(entry.count>=10){entry.blockedUntil=now+30000;entry.count=0;entry.windowStart=now;}
-              joinFailures.set(roomId,entry);
-              while(joinFailures.size>1024)joinFailures.delete(joinFailures.keys().next().value);
-            }
-            fail('permission-denied','رمز الغرفة أو كلمة المرور غير صحيحة');
-          }
-          joinFailures.delete(roomId);
-        }
+        if(members.some(doc=>doc.exists&&hasBlocked(doc.data(),uid)))fail('permission-denied','حظرك أحد أعضاء الغرفة');
         const seat=[0,1,2,3].find(i=>!r.players.some(p=>p.index===i));r.players.push(player(me,seat));r.botSeats=(r.botSeats||[]).filter(i=>i!==seat);r.memberUids.push(uid);
       }
       if(finishedOld)await detachFinished(tx,uid,finishedOld,now);
@@ -1475,8 +1500,10 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
     const cacheable=['poll','move','readyRound','nextRound','chat'].includes(op);
     const roomOp=cacheable||['fillBots','start','leave','rematchVote','kick'].includes(op);
     let lockRoomId=roomOp&&id(d.roomId)?d.roomId:null;
-    if(!lockRoomId&&op==='joinRoom'&&typeof d.code==='string'&&/^[A-Za-z2-9]{6}$/.test(d.code.trim()))
-      lockRoomId=`v${VERSION}_${d.code.trim().toUpperCase()}`;
+    if(!lockRoomId&&op==='joinRoom'&&validRoomCode(normalizeRoomCode(d.code)))
+      lockRoomId=`v${VERSION}_${normalizeRoomCode(d.code)}`;
+    if(!lockRoomId&&op==='joinRoom'&&!normalizeRoomCode(d.code)&&id(d.roomId))
+      lockRoomId=d.roomId;
     if(lockRoomId)return runLocked(lockRoomId,async()=>{
       // Polls load through the shared 5s snapshot, so a waiting/finished
       // room costs exactly the reads it cost before batch 10 and a playing
@@ -1662,16 +1689,20 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
     if(op==='createRoom'&&typeof d.password==='string'&&d.password.trim().length>=4&&d.password.length<=64){
       prepared.salt=randomBytes(16).toString('hex');
       prepared.passwordHash=await passwordHash(d.password.trim(),prepared.salt);
-    }else if(op==='joinRoom'&&typeof d.code==='string'&&/^[A-Za-z2-9]{6}$/.test(d.code.trim())){
-      const roomId=`v${VERSION}_${d.code.trim().toUpperCase()}`;
-      const secret=(await ref(`roomSecrets/${roomId}`).get()).data();
-      if(secret?.passwordHash){
-        prepared.roomId=roomId;prepared.salt=secret.salt;prepared.expected=secret.passwordHash;
-        prepared.attempt=await passwordHash(typeof d.password==='string'?d.password.trim():'',secret.salt);
-      }
     }
-    let events=[];
-    const result=await db.runTransaction(async tx=>{
+    // Batch 18 guessing gate, outside the transaction so a Firestore retry
+    // can never double-count and no Firestore write is spent on counting.
+    // Only code attempts count: a roomId join to a public room and an
+    // accepted invite are not guesses.
+    const joinCode=op==='joinRoom'?normalizeRoomCode(d.code):'';
+    if(joinCode){
+      const entry=codeGuesses.get(uid);
+      if(entry&&clock()<entry.blockedUntil)
+        fail('resource-exhausted','محاولات كثيرة؛ انتظر خمس دقائق');
+      if(!validRoomCode(joinCode)){noteCodeFailure(uid,clock());fail('invalid-argument',CODE_FAIL);}
+    }
+    let events=[],result;
+    try{result=await db.runTransaction(async tx=>{
       events=[];
       const receipt=mutation&&!receiptlessOps.has(op)?ref(`operations/${hash(`${uid}:${input.requestId}`)}`):null;
       const fingerprint=hash(JSON.stringify({op,d}));
@@ -1686,7 +1717,11 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       const result=await operate(tx,uid,op,d,clock(),undefined,(recipient,event)=>events.push([recipient,event]),prepared);
       if(receipt)tx.create(receipt,{uid,fingerprint,result:JSON.stringify(result),expiresAt:stamp(now+24*HOUR)});
       return result;
-    });
+    });}catch(error){
+      if(joinCode&&error?.message===CODE_FAIL)noteCodeFailure(uid,clock());
+      throw error;
+    }
+    if(joinCode)codeGuesses.delete(uid);
     if(mutation||op==='poll')pollCache.delete(result?.room?._id??d.roomId);
     if(op==='equipItem')pollCache.clear();
     for(const [recipient,event] of events)notifications?.publish(recipient,event);
