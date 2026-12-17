@@ -510,7 +510,7 @@ test('permanent deletion resumes safely and removes the Auth account and linked 
   await assert.rejects(auth.getUser(uid),e=>e.code==='auth/user-not-found');
   for(const ref of refs)assert(!(await ref.get()).exists,ref.path);
   const remaining=(await call(peer,'poll',{roomId:room._id})).room;
-  assert.deepEqual(remaining.memberUids,[peer]);
+  assert.deepEqual(remaining.players.map(p=>p.uid),[peer]);assert(!('memberUids' in remaining));
   assert.equal(remaining.hostId,peer);
   assert(!await contact(peer,uid));
   assert.deepEqual(await admin('owner','deleteUser',{uid,confirm:uid}),{state:'completed'});
@@ -557,4 +557,89 @@ test('bot reactions persist with public outcomes without exposing cooldown state
   assert.equal(result.room.chat[0].seat,sender);assert.equal(result.room.botReaction,undefined);
   assert.equal((await call(uid,'poll',{roomId})).room.chat.length,1);
   await call(uid,'leave',{roomId});
+});
+
+// Batch 3 emulator coverage lives in this file: test files run in parallel
+// against one emulator, and these tests create profiles/rooms that would
+// pollute the global counts asserted above.
+async function eprofile(uid){await call(uid,'profile',{name:uid,age:25,gender:'male',country:'LY',avatar:'avatar_1',complete:true});}
+async function efinish(roomId,host){
+  const secretRef=db.doc(`roomSecrets/${roomId}`);
+  const room=(await db.doc(`rooms/${roomId}`).get()).data();
+  const seat=room.players.find(p=>p.uid===host).index;
+  const state=JSON.parse((await secretRef.get()).data().state);
+  Object.assign(state,{round:2,phase:'collecting',presentation:'',bids:[11,0,2,3],
+    taken:[0,0,0,0],tricks:10,lead:seat,trick:[13,14,15,16]});
+  [state.bids[0],state.bids[seat]]=[state.bids[seat],state.bids[0]];
+  state.taken[seat]=10;state.trick[seat]=25;
+  await secretRef.update({state:JSON.stringify(state)});
+  now+=16000;
+  const done=await call(host,'poll',{roomId});
+  assert.equal(done.room.status,'finished');
+  return done;
+}
+async function estarted(host,guest){
+  const created=await call(host,'createRoom',{mode:'FFA',target:31,difficulty:1,isPublic:true,password:''});
+  if(guest)await call(guest,'joinRoom',{code:created.room.code,password:''});
+  await call(host,'fillBots',{roomId:created.room._id});
+  await call(host,'start',{roomId:created.room._id});
+  return created;
+}
+
+test('emulator: rematch, kick and block hold under real transactions',{skip:!enabled},async()=>{
+  for(const uid of ['b3-host','b3-guest','b3-third'])await eprofile(uid);
+  // Kick + block in a waiting room.
+  const created=await call('b3-host','createRoom',{mode:'FFA',target:31,difficulty:1,isPublic:true,password:''});
+  const roomId=created.room._id;
+  await call('b3-guest','joinRoom',{code:created.room.code,password:''});
+  await call('b3-host','kick',{roomId,targetUid:'b3-guest'});
+  await assert.rejects(call('b3-guest','poll',{roomId}),e=>e.message==='طردك المضيف من الغرفة');
+  await reject(call('b3-guest','joinRoom',{code:created.room.code,password:''}),'permission-denied');
+  await call('b3-host','block',{toUid:'b3-third'});
+  await reject(call('b3-third','joinRoom',{code:created.room.code,password:''}),'permission-denied');
+  assert.deepEqual((await call('b3-host','blockedList')).items.map(i=>i.uid),['b3-third']);
+  assert.deepEqual((await call('b3-third','blockedList')).items,[]);
+  await call('b3-host','leave',{roomId});
+  // Rematch with a guest who instead creates a new room (old-client flow):
+  // detach completes the host vote and the new match starts solo.
+  await call('b3-host','unblock',{toUid:'b3-third'});
+  const match=await estarted('b3-host','b3-third');
+  await efinish(match.room._id,'b3-host');
+  const goldBefore=(await call('b3-host','store')).gold;
+  await call('b3-host','rematchVote',{roomId:match.room._id,accept:true});
+  const elsewhere=await call('b3-third','createRoom',{mode:'FFA',target:61,difficulty:0,isPublic:true,password:''});
+  assert.equal(elsewhere.room.status,'waiting');
+  const polled=await call('b3-host','poll',{roomId:match.room._id});
+  assert.equal(polled.room.status,'playing','detach completed the rematch vote');
+  assert.deepEqual(polled.room.players.map(p=>p.uid),['b3-host']);
+  assert.equal((await call('b3-host','store')).gold,goldBefore,'reward paid once');
+  await call('b3-host','leave',{roomId:match.room._id});
+  await call('b3-third','leave',{roomId:elsewhere.room._id});
+});
+
+test('emulator: self deletion detaches rooms and friends, deletes Auth, spares the peer',{skip:!authEnabled},async()=>{
+  const auth=getAuth(app);
+  for(const uid of ['b3-leaver','b3-peer']){
+    await auth.createUser({uid}).catch(e=>{if(e.code!=='auth/uid-already-exists')throw e;});
+    await eprofile(uid);
+  }
+  await call('b3-leaver','requestFriend',{toUid:'b3-peer'});
+  await call('b3-peer','answerFriend',{fromUid:'b3-leaver',accept:true});
+  const match=await estarted('b3-leaver','b3-peer');
+  await efinish(match.room._id,'b3-leaver');
+  assert.deepEqual(await call('b3-leaver','deleteAccount',{confirm:'DELETE'}),{status:'deleting',state:'pending'});
+  const job=db.doc('accountDeletions/b3-leaver');
+  assert.equal(await processDeletion(db,auth,job,api.invalidateRoom),true);
+  assert(!(await db.doc('users/b3-leaver').get()).exists);
+  await assert.rejects(auth.getUser('b3-leaver'),e=>e.code==='auth/user-not-found');
+  assert.equal((await job.get()).data().state,'completed');
+  // Finished room survives for the peer, who can still rematch solo.
+  const room=(await db.doc(`rooms/${match.room._id}`).get()).data();
+  assert.equal(room.status,'finished');
+  assert.deepEqual(room.memberUids,['b3-peer']);
+  const peer=(await db.doc('users/b3-peer').get()).data();
+  assert(!peer.contacts.some(f=>f.uid==='b3-leaver'));
+  const started=await call('b3-peer','rematchVote',{roomId:match.room._id,accept:true});
+  assert.equal(started.room.status,'playing');
+  await call('b3-peer','leave',{roomId:match.room._id});
 });
