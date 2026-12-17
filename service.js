@@ -8,6 +8,7 @@ const engine = require('./engine');
 const {completeProfile,validateProfileEdit}=require('./profile');
 const {removeMember,removeRoom}=require('./room-lifecycle');
 const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS}=require('./account-data');
+const {queueDeletion}=require('./account-deletion');
 const VERSION=3, HOUR=3600000, REMATCH_MS=120000;
 // The hub sends a presence heartbeat every 3 minutes; the previous 150s window
 // showed a seated player as offline for 30s between beats. Keep a margin.
@@ -151,7 +152,7 @@ function reply(room,state,uid,now){
   }
   return out;
 }
-function createService(db, clock=Date.now, notifications){
+function createService(db, clock=Date.now, notifications, options={}){
   // shortcut: single-instance memory limits reset on restart; share counters before scaling out.
   const rateLimits=new Map();
   // shortcut: five-second snapshots bound cross-instance staleness; use shared invalidation before scaling out.
@@ -709,7 +710,7 @@ function createService(db, clock=Date.now, notifications){
     const op=str(input.op,1,32),d=input.payload??{},mutation=!readOps.has(op);if(mutation&&(!id(input.requestId)||input.requestId.length<16))fail('invalid-argument','معرّف عملية مطلوب');
     if(mutation)stats.mutations++;
     // Limit attempts, including failed passwords, separately from the operation transaction.
-    const now=clock(),sensitive=['joinRoom','createRoom','invite','requestFriend'].includes(op),window=Math.floor(now/60000);
+    const now=clock(),sensitive=['joinRoom','createRoom','invite','requestFriend','deleteAccount'].includes(op),window=Math.floor(now/60000);
     // One Render instance: throttle in memory instead of billing a Firestore write per poll.
     if(rateLimits.size>=10000)for(const [key,value] of rateLimits)if(value.window!==window)rateLimits.delete(key);
     if(!rateLimits.has(uid)&&rateLimits.size>=10000)fail('resource-exhausted','الخادم مشغول؛ حاول لاحقًا');
@@ -717,6 +718,17 @@ function createService(db, clock=Date.now, notifications){
     if(rate.count>=180||(sensitive&&rate.sensitive>=12))fail('resource-exhausted','طلبات كثيرة؛ انتظر دقيقة');
     rate.count++;if(sensitive)rate.sensitive++;rateLimits.set(uid,rate);
     lastActivityAt=now;
+    if(op==='deleteAccount'){
+      // Self-service deletion reuses the admin deletion engine: queueing is
+      // idempotent, marks the profile deleting at once, and maintenance
+      // detaches rooms/friends/requests/results, then deletes Auth. The
+      // exact confirm literal cannot pass by accident or a stray tap.
+      keys(d,['confirm']);
+      if(d.confirm!=='DELETE')fail('invalid-argument','أكّد حذف الحساب أولًا');
+      if(options.adminUids?.has(uid))fail('permission-denied','لا يمكن حذف حساب إداري من اللعبة');
+      const job=await queueDeletion(db,uid,uid);
+      return {status:'deleting',state:job.state};
+    }
     if(op==='leaderboard'){
       keys(d,[]);
       if(leaderboardCache&&now<leaderboardCache.until)return {items:leaderboardCache.items,updatedAt:leaderboardCache.updatedAt};

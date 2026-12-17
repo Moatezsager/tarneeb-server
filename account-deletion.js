@@ -40,13 +40,14 @@ async function detachRooms(db, uid, invalidateRoom) {
         const room = current.data();
         if (!room?.memberUids.includes(uid)) return;
         const members = room.memberUids;
-        if (![2,3].includes(room.protocolVersion) || members.length === 1 || !secretDoc.exists || room.status === 'finished') {
+        if (![2,3].includes(room.protocolVersion) || members.length === 1 || !secretDoc.exists) {
           await removeRoom(tx, db, doc.id, members);
           return;
         }
         const secret = secretDoc.data();
         const seat = room.players.find(player => player.uid === uid)?.index;
         removeMember(room, secret, uid);
+        room.rematchVotes = (room.rematchVotes || []).filter(vote => vote !== uid);
         room.chat = (room.chat || []).filter(message => message.uid !== uid);
         if (room.chatCooldown) delete room.chatCooldown[uid];
         if (secret.state && Number.isInteger(seat)) {

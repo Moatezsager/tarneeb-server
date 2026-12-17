@@ -18,7 +18,7 @@ if(production&&(process.env.FIRESTORE_EMULATOR_HOST||process.env.FIREBASE_AUTH_E
 const adminUids=new Set((process.env.ADMIN_UIDS||'').split(',').map(s=>s.trim()).filter(Boolean));
 if(!adminUids.size)throw Error('ADMIN_UIDS must contain at least one Firebase Authentication UID');
 initializeApp({credential:applicationDefault(),projectId});
-const db=getFirestore(databaseId),auth=getAuth(),notifications=createNotifications(),execute=createService(db,Date.now,notifications);
+const db=getFirestore(databaseId),auth=getAuth(),notifications=createNotifications(),execute=createService(db,Date.now,notifications,{adminUids});
 const maintenance=createMaintenance(db,auth,execute.invalidateRoom,execute.activityAt);
 const server=createHttpServer({auth,execute,admin:createAdmin(db,auth,adminUids,maintenance,execute.invalidateRoom),adminUids,origin,webOrigins,projectId,webApiKey:process.env.FIREBASE_WEB_API_KEY,production,maintenance,notifications});
 const cleanup=setInterval(maintenance.run,INTERVAL_MS);
