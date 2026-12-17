@@ -53,7 +53,7 @@ function seedUser(db,uid){
     economy:{gold:0,owned:[],points:0,wins:0,games:0}});
 }
 
-test('a game step writes only the secret document, a waiting change only rooms',async()=>{
+test('game steps checkpoint sparsely instead of writing every step (batch 10)',async()=>{
   const db=fakeDb();seedUser(db,'host');
   let now=1000000;
   const api=createService(db,()=>now);
@@ -72,9 +72,8 @@ test('a game step writes only the secret document, a waiting change only rooms',
   const started=await call('start',{roomId});
   assert.deepEqual(counts(),{rooms:before.rooms+1,secrets:before.secrets+1},'start writes both');
 
-  // Poll-driven bot steps: every state revision is persisted in the secret
-  // document; rooms is written only for the periodic touch, a bot reaction
-  // or a status flip, never once per step.
+  // Poll-driven bot steps run in memory (batch 10): Firestore only gets
+  // checkpoints at round boundaries and every 60s, never once per step.
   before=counts();
   let snapshot,steps=0,lastRevision=started.view.revision;
   for(let i=0;i<240;i++){
@@ -85,15 +84,16 @@ test('a game step writes only the secret document, a waiting change only rooms',
       await call('readyRound',{roomId,round:snapshot.view.round});
   }
   const after=counts();
-  assert.ok(steps>=40,`expected many persisted steps, got ${steps}`);
-  assert.ok(after.secrets-before.secrets>=steps,'every step persisted its state');
+  assert.ok(steps>=40,`expected many steps, got ${steps}`);
+  assert.ok(after.secrets-before.secrets<steps/3,
+    `secret checkpointed ${after.secrets-before.secrets} times for ${steps} steps`);
   assert.ok(after.rooms-before.rooms<=6,
     `rooms written ${after.rooms-before.rooms} times for ${steps} steps (touch/reaction only)`);
-  assert.ok((after.rooms-before.rooms)+(after.secrets-before.secrets)<steps*1.2,
-    'total room-document writes stay near one per step, not two');
+  assert.ok((after.rooms-before.rooms)+(after.secrets-before.secrets)<steps/2,
+    'total room-document writes are a small fraction of steps');
 });
 
-test('state survives a service restart mid-match (no memory-only game state)',async()=>{
+test('restart resumes from the last checkpoint exactly (batch 10)',async()=>{
   const db=fakeDb();seedUser(db,'host');
   let now=2000000;
   let api=createService(db,()=>now);
@@ -103,11 +103,17 @@ test('state survives a service restart mid-match (no memory-only game state)',as
   await call('fillBots',{roomId});
   await call('start',{roomId});
   let snapshot;
-  for(let i=0;i<30;i++){now+=1700;snapshot=await call('poll',{roomId});}
+  // Poll until a periodic checkpoint lands, then snapshot that exact state.
+  for(let i=0;i<80&&(api.diagnostics().stats.checkpoints||0)<2;i++){
+    now+=1700;snapshot=await call('poll',{roomId});
+    if(snapshot.view.phase==='round_end'&&snapshot.view.winner<0)
+      snapshot=await call('readyRound',{roomId,round:snapshot.view.round});
+  }
+  assert.ok((api.diagnostics().stats.checkpoints||0)>=2,'periodic checkpoint landed');
   const revision=snapshot.view.revision,scores=[...snapshot.view.scores];
   assert.ok(revision>5,'match advanced before restart');
   // A fresh service instance over the same store is a Render restart: the
-  // persisted secret state must resume exactly, not reset or lose steps.
+  // checkpointed secret state must resume exactly at the checkpoint.
   api=createService(db,()=>now);
   const resumed=await call('poll',{roomId});
   assert.equal(resumed.view.revision,revision,'revision preserved across restart');
@@ -117,7 +123,7 @@ test('state survives a service restart mid-match (no memory-only game state)',as
   assert.ok(continued.view.revision>=revision,'match continues after restart');
 });
 
-test('human move writes only the secret document',async()=>{
+test('human move is memory-only until the next checkpoint (batch 10)',async()=>{
   const db=fakeDb();seedUser(db,'host');
   let now=3000000;
   const api=createService(db,()=>now);
@@ -139,6 +145,6 @@ test('human move writes only the secret document',async()=>{
   assert.ok(snapshot,'host turn reached');
   const before={rooms:db.writesTo('rooms/'),secrets:db.writesTo('roomSecrets/')};
   await call('move',{roomId,action:'play',value:snapshot.view.legal[0],expectedRevision:snapshot.view.revision});
-  assert.equal(db.writesTo('roomSecrets/'),before.secrets+1,'move persists state once');
+  assert.equal(db.writesTo('roomSecrets/'),before.secrets,'move writes no secret before checkpoint');
   assert.equal(db.writesTo('rooms/'),before.rooms,'move does not rewrite the room document');
 });

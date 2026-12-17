@@ -67,9 +67,12 @@ test('atomic profiles, social graph, invitations, room seats, server turns, retr
   const card=engine.legal(state,state.current)[0],move={roomId,action:'play',value:card,expectedRevision:state.revision};
   await reject(call(other,'move',move),'invalid-argument');await reject(call(actor,'move',{...move,playerIdx:state.current}),'invalid-argument');await reject(call(actor,'move',{...move,expectedRevision:-1}),'failed-precondition');
   const moveId=rid();const concurrent=await Promise.allSettled([call(actor,'move',move,moveId),call(actor,'move',move,moveId),...room.players.map(p=>call(p.uid,'poll',{roomId}))]);const moves=concurrent.slice(0,2);assert.equal(moves.filter(r=>r.status==='fulfilled').length,1,'exactly one concurrent duplicate move applies');assert.equal(moves.find(r=>r.status==='rejected').reason.code,'failed-precondition','duplicate move is revision-guarded, no receipt');await reject(call(actor,'move',move,moveId),'failed-precondition');
-  const saved=JSON.parse((await db.doc(`roomSecrets/${roomId}`).get()).data().state);assert.equal(saved.revision,state.revision+1);
+  // Batch 10: the move lives in memory until a checkpoint; the fulfilled
+  // reply carries the new revision and leaving flushes it to Firestore.
+  assert.equal(moves.find(r=>r.status==='fulfilled').value.view.revision,state.revision+1);
   await reject(call(actor,'move',move),'failed-precondition');
-  await call('host','leave',{roomId});room=(await db.doc(`rooms/${roomId}`).get()).data();assert.notEqual(room.hostId,'host');assert.equal(room.status,'playing');
+  await call('host','leave',{roomId});
+  const saved=JSON.parse((await db.doc(`roomSecrets/${roomId}`).get()).data().state);assert.equal(saved.revision,state.revision+1,'leave flush checkpoints the live state');room=(await db.doc(`rooms/${roomId}`).get()).data();assert.notEqual(room.hostId,'host');assert.equal(room.status,'playing');
   now+=50000;const advanced=await call('guest','poll',{roomId});assert(advanced.view.revision>saved.revision,'server timeout advances even after host leaves');
   await call('host','removeFriend',{toUid:'guest'});assert(!await contact('host','guest'));assert(!await contact('guest','host'));
   assert.equal((await call('guest','activeRoom')).roomId,roomId);
@@ -169,6 +172,7 @@ test('deployed-rule candidate denies direct mutations, private state and legacy 
     Object.assign(state,{phase:'round_end',presentation:'',turnDueAt:now+15000});
     state.revision++;
     await secret.update({state:JSON.stringify(state)});
+    api.invalidateRoom(roomId); // fixture rewrote the checkpoint; drop the live entry
     return state.round;
   }
   const round=await endRound();
@@ -322,10 +326,12 @@ test('room chat is member-only, bounded, idempotent and independent of game turn
   // 5.1s spacing stays under the 6-per-30s flood limit (batch 7).
   for(let i=0;i<13;i++){now+=5100;await call('chatHost','chat',{roomId,text:`message ${i}`});}
   const secretAfter=await db.doc(`roomSecrets/${roomId}`).get();
-  assert(secretBefore.updateTime.isEqual(secretAfter.updateTime),'chat must never write game state');
+  const stateBefore=JSON.parse(secretBefore.data().state),stateAfter=JSON.parse(secretAfter.data().state);
+  delete stateBefore.idleStreak;delete stateAfter.idleStreak; // normalized on first checkpoint
+  assert.deepEqual(stateAfter,stateBefore,'chat must never change game state');
+  await call('chatGuest','leave',{roomId}); // flushes the live entry (batch 10)
   const room=(await db.doc(`rooms/${roomId}`).get()).data();assert.equal(room.chat.length,12);
   assert.equal(new Set(room.chat.map(m=>m.id)).size,12);
-  await call('chatGuest','leave',{roomId});
   await reject(call('chatGuest','chat',{roomId,text:'left'}),'permission-denied');
 });
 
@@ -572,6 +578,7 @@ async function efinish(roomId,host){
   [state.bids[0],state.bids[seat]]=[state.bids[seat],state.bids[0]];
   state.taken[seat]=10;state.trick[seat]=25;
   await secretRef.update({state:JSON.stringify(state)});
+  api.invalidateRoom(roomId); // fixture rewrote the checkpoint; drop the live entry
   now+=16000;
   const done=await call(host,'poll',{roomId});
   assert.equal(done.room.status,'finished');

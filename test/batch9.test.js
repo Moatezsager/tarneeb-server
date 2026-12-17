@@ -115,6 +115,7 @@ async function finishWith(h,roomId,caller,scoresByUid,winnerUid){
   state.winner=secret.matchParticipants.find(p=>p.uid===winnerUid).index;
   state.phase='round_end';state.presentation='';
   secret.state=JSON.stringify(state);
+  h.api.invalidateRoom(roomId); // batch 10 live entry must reload the fixture checkpoint
   const done=await h.call(caller,'poll',{roomId});
   assert.equal(done.room.status,'finished');
   return done;

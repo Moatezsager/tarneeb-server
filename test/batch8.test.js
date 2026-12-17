@@ -75,9 +75,14 @@ function harness(uids,options){
   const call=(uid,op,payload={})=>api(uid,{op,payload,requestId:rid(),protocolVersion:3});
   return {db,api,call,advance:ms=>{now+=ms;},now:()=>now};
 }
-function editState(db,roomId,fn){
-  const secret=db.store.get(`roomSecrets/${roomId}`),state=JSON.parse(secret.state);
-  fn(state);secret.state=JSON.stringify(state);return state;
+function editState(h,roomId,fn){
+  const secret=h.db.store.get(`roomSecrets/${roomId}`),state=JSON.parse(secret.state);
+  fn(state);secret.state=JSON.stringify(state);
+  // Batch 10: a playing room is authoritative in memory, so a fixture that
+  // rewrites the persisted checkpoint must invalidate the live entry,
+  // exactly as admin/maintenance invalidation does in production.
+  h.api.invalidateRoom(roomId);
+  return state;
 }
 async function startedRoom(h,host='host'){
   const created=await h.call(host,'createRoom',{mode:'FFA',target:61,difficulty:1,isPublic:true,password:''});
@@ -158,7 +163,7 @@ test('bot-paced deadlines and virtual catch-up never inflate the streak',()=>{
 test('polling never wakes an idle seat; move and chat restore it at once',async()=>{
   const h=harness(['host']);
   const {roomId,seat}=await startedRoom(h);
-  const arm=()=>editState(h.db,roomId,state=>{
+  const arm=()=>editState(h,roomId,state=>{
     Object.assign(state,{phase:'playing',presentation:'',current:seat,lead:seat,
       trick:[-1,-1,-1,-1],winner:-1,turn_seconds:6,turnDueAt:h.now()+6000});
     state.idleStreak=[0,0,0,0];state.idleStreak[seat]=2;
@@ -178,18 +183,23 @@ test('polling never wakes an idle seat; move and chat restore it at once',async(
   assert.equal(chatted.view.autopilot[seat],false,'chat restores the seat');
   assert.equal(chatted.view.turn_seconds,25);
   assert.ok(chatted.view.turn_remaining>20,'restored seat gets the full human budget from now');
-  assert.equal(JSON.parse(h.db.store.get(`roomSecrets/${roomId}`).state).idleStreak[seat],0,'the reset is persisted');
   // Ordinary chat (no streak to reset) writes no secret document.
   h.advance(3100);
   const secretWrites=h.db.writesTo('roomSecrets/');
   await h.call('host','chat',{roomId,text:'تمام'});
   assert.equal(h.db.writesTo('roomSecrets/'),secretWrites,'ordinary chat adds no state write');
+  // Batch 10: the reset lives in memory until a checkpoint; the next chat
+  // after the checkpoint window persists it with the state.
+  h.advance(60000);
+  await h.call('host','chat',{roomId,text:'لسا هنا'});
+  assert.equal(JSON.parse(h.db.store.get(`roomSecrets/${roomId}`).state).idleStreak[seat],0,
+    'the reset is persisted at the next checkpoint');
 });
 
 test('ready wakes the seat and a new round resets every streak',async()=>{
   const h=harness(['host']);
   const {roomId}=await startedRoom(h);
-  const before=editState(h.db,roomId,state=>{
+  const before=editState(h,roomId,state=>{
     Object.assign(state,{phase:'round_end',presentation:'',winner:-1,turnDueAt:h.now()+15000});
     state.idleStreak=[2,2,2,2];delete state.readyUids;
   });
@@ -280,11 +290,11 @@ test('N requests with one token verify once; invalidation re-verifies at once',a
 });
 
 test('token cache expires and evicts oldest past its cap',async t=>{
-  const f=await httpFixture(t,{tokenCacheMs:40,tokenCacheMax:2});
+  const f=await httpFixture(t,{tokenCacheMs:250,tokenCacheMax:2});
   const call=token=>f.post({op:'poll',protocolVersion:3},token);
   await call('a:t');await call('a:t');
   assert.equal(f.verified(),1);
-  await new Promise(resolve=>setTimeout(resolve,60));
+  await new Promise(resolve=>setTimeout(resolve,300));
   await call('a:t');
   assert.equal(f.verified(),2,'expired entry re-verifies');
   await call('b:t');await call('c:t');
@@ -353,7 +363,7 @@ test('a fresh service on the same database resumes the match and autopilot',asyn
   const started=await h.call('host','start',{roomId});
   const hostSeat=started.room.players.find(p=>p.uid==='host').index;
   const botSeat=[0,1,2,3].find(i=>!started.room.players.some(p=>p.index===i));
-  const armed=editState(h.db,roomId,state=>{
+  const armed=editState(h,roomId,state=>{
     Object.assign(state,{phase:'playing',presentation:'',current:botSeat,lead:botSeat,
       trick:[-1,-1,-1,-1],winner:-1,turn_seconds:1.6,turnDueAt:h.now()+1600});
     state.idleStreak=[0,0,0,0];state.idleStreak[hostSeat]=2;
