@@ -438,15 +438,17 @@ function createService(db, clock=Date.now, notifications, options={}){
       if(hasBlocked(me,d.toUid))return {status:'blocked'};
       if(current.length>=MAX_CONTACTS)fail('resource-exhausted','قائمة الحظر ممتلئة');
       const to=await profile(tx,d.toUid);
-      tx.update(ref(`users/${uid}`),{blocked:[...current,{uid:d.toUid,name:to.name,avatar:to.avatar,at:now}],updatedAt:stamp(now)});
       // Blocking also ends the friendship both ways, or the blocked player
-      // would keep friend-only profile fields and invite rights.
-      for(const [own,other] of [[me,to],[to,me]]){
-        const list=own.contacts;
-        if(Array.isArray(list)){
-          if(list.some(friend=>friend.uid===other.uid))tx.update(ref(`users/${own.uid}`),{contacts:list.filter(friend=>friend.uid!==other.uid)});
-        }else tx.delete(ref(`users/${own.uid}/friends/${other.uid}`));
-      }
+      // would keep friend-only profile fields and invite rights. One update
+      // per document: never write the same doc twice in a transaction.
+      const ownUpdate={blocked:[...current,{uid:d.toUid,name:to.name,avatar:to.avatar,at:now}],updatedAt:stamp(now)};
+      if(Array.isArray(me.contacts)&&me.contacts.some(friend=>friend.uid===d.toUid))
+        ownUpdate.contacts=me.contacts.filter(friend=>friend.uid!==d.toUid);
+      tx.update(ref(`users/${uid}`),ownUpdate);
+      if(Array.isArray(to.contacts)){
+        if(to.contacts.some(friend=>friend.uid===uid))tx.update(ref(`users/${d.toUid}`),{contacts:to.contacts.filter(friend=>friend.uid!==uid)});
+      }else tx.delete(ref(`users/${d.toUid}/friends/${uid}`));
+      if(!Array.isArray(me.contacts))tx.delete(ref(`users/${uid}/friends/${d.toUid}`));
       return {status:'blocked'};
     }
     if(op==='listRooms'){

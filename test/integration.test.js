@@ -595,7 +595,11 @@ test('emulator: rematch, kick and block hold under real transactions',{skip:!ena
   await call('b3-host','kick',{roomId,targetUid:'b3-guest'});
   await assert.rejects(call('b3-guest','poll',{roomId}),e=>e.message==='طردك المضيف من الغرفة');
   await reject(call('b3-guest','joinRoom',{code:created.room.code,password:''}),'permission-denied');
+  await call('b3-host','requestFriend',{toUid:'b3-third'});
+  await call('b3-third','answerFriend',{fromUid:'b3-host',accept:true});
   await call('b3-host','block',{toUid:'b3-third'});
+  assert.equal((await call('b3-host','friends')).items.length,0,'block ends friendship');
+  assert.equal((await call('b3-third','friends')).items.length,0);
   await reject(call('b3-third','joinRoom',{code:created.room.code,password:''}),'permission-denied');
   assert.deepEqual((await call('b3-host','blockedList')).items.map(i=>i.uid),['b3-third']);
   assert.deepEqual((await call('b3-third','blockedList')).items,[]);
