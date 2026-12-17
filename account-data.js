@@ -13,6 +13,47 @@ const dayString=value=>{
   const [y,m,d]=value.split('-').map(Number),date=new Date(Date.UTC(y,m-1,d));
   return date.getUTCFullYear()===y&&date.getUTCMonth()===m-1&&date.getUTCDate()===d?value:'';
 };
+// Batch 19 match history: the last 20 settled matches, newest first, inside
+// the same economy document, so settlement keeps its one write per
+// participant and no new collection or read appears. Private to the owner:
+// only ownProfile (and the self profile edit reply) serializes it.
+const HISTORY_MAX=20;
+const cleanName=value=>typeof value==='string'&&value.trim()
+  ?Array.from(value.trim()).slice(0,64).join(''):'لاعب';
+function normalizeHistoryPlayer(raw){
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return null;
+  const uid=typeof raw.uid==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(raw.uid)?raw.uid:'';
+  // A bot never carries a uid, and a human without a valid uid is not one.
+  const human=raw.human===true&&uid!=='';
+  return {uid:human?uid:'',name:cleanName(raw.name),human,
+    score:intIn(raw.score,0,-100000,100000)};
+}
+function normalizeHistory(raw){
+  if(!Array.isArray(raw))return [];
+  return raw.filter(entry=>entry&&typeof entry==='object'&&!Array.isArray(entry))
+    .map(entry=>{
+      const players=(Array.isArray(entry.players)?entry.players:[])
+        .slice(0,3).map(normalizeHistoryPlayer).filter(Boolean);
+      const score=intIn(entry.score,0,-100000,100000);
+      return {
+        at:intIn(entry.at,0,0,4102444800000),
+        won:entry.won===true,
+        left:entry.left===true,
+        score,
+        // Stored rank wins; a corrupt one is rebuilt from the seat scores.
+        rank:intIn(entry.rank,Math.min(4,1+players.filter(p=>p.score>score).length),1,4),
+        target:intIn(entry.target,0,0,100000),
+        pace:entry.pace==='fast'?'fast':'normal',
+        gold:intIn(entry.gold,0,0,1000000),
+        ratingDelta:intIn(entry.ratingDelta,0,-1000,1000),
+        players,
+      };
+    })
+    .sort((a,b)=>b.at-a.at)
+    .slice(0,HISTORY_MAX);
+}
+// Owner-only view: a fresh normalized copy, never shared with stored state.
+const historyView=account=>normalizeHistory((account?.value??account)?.history);
 function normalizeEconomy(raw){
   const e=raw&&typeof raw==='object'&&!Array.isArray(raw)?raw:{};
   const winStreak=intIn(e.winStreak,0,0,100000);
@@ -49,6 +90,7 @@ function normalizeEconomy(raw){
     bestDailyStreak:Math.max(dayString(e.dailyDay)?intIn(e.dailyStreak,0,0,10000):0,
       intIn(e.bestDailyStreak,0,0,10000)),
     achMask:intIn(e.achMask,0,0,4095),
+    history:normalizeHistory(e.history),
   };
 }
 
@@ -208,5 +250,5 @@ async function hasFriend(tx, db, uid, user, other) {
 }
 
 module.exports = {economy, saveEconomy, contacts, saveContacts, hasFriend, MAX_CONTACTS,
-  normalizeEconomy, progressView, ratingTier, libyaDay, previousDay, dailyReward,
+  normalizeEconomy, progressView, historyView, HISTORY_MAX, ratingTier, libyaDay, previousDay, dailyReward,
   MISSIONS, ACHIEVEMENTS, achievementMask, missionsView, achievementsView, applyMatchProgress};

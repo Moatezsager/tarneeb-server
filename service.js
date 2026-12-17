@@ -7,7 +7,7 @@ const {AppError:HttpsError} = require('./errors');
 const engine = require('./engine');
 const {completeProfile,validateProfileEdit}=require('./profile');
 const {removeMember,removeRoom}=require('./room-lifecycle');
-const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS,progressView,ratingTier,libyaDay,previousDay,dailyReward,achievementMask,applyMatchProgress}=require('./account-data');
+const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS,progressView,historyView,HISTORY_MAX,ratingTier,libyaDay,previousDay,dailyReward,achievementMask,applyMatchProgress}=require('./account-data');
 const {queueDeletion}=require('./account-deletion');
 const {maskProfanity,containsProfanity}=require('./profanity');
 const {createQuota,wrapDb}=require('./quota');
@@ -570,6 +570,19 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       }
       const flawlessSeat=history.length>0&&history.length===state.round&&
         roundWins[state.winner]===history.length?state.winner:-1;
+      // Batch 19: all four seats as the table finished, for each eligible
+      // participant's private history entry. A participant seat is human
+      // even after leaving; a bot seat keeps uid '' and its state.names
+      // name. A leaver's name comes from their account, a deleted or
+      // deleting participant falls back to the name the table knew.
+      const participantBySeat=new Map(participants.map(p=>[p.index,p.uid]));
+      const nameByUid=new Map(eligible.map(x=>[x.p.uid,x.doc.data().name]));
+      const seats=[0,1,2,3].map(seat=>{
+        const uid=participantBySeat.get(seat)||'';
+        return {uid,name:r.players.find(p=>p.index===seat)?.name||nameByUid.get(uid)
+          ||state.names?.[seat]||'لاعب',human:uid!=='',
+          score:Number.isFinite(state.scores?.[seat])?Math.trunc(state.scores[seat]):0};
+      });
       const progressionByUid={};
       for(let i=0;i<eligible.length;i++){
         const {p,doc,account}=eligible[i],e=account.value,current=seated.get(p.uid);
@@ -613,6 +626,19 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
           winStreak:e.winStreak,bestScore:e.bestScore,rated,
           missionGold:batch12.missionGold,missionsCompleted:batch12.completed,
           achievementsUnlocked:batch12.unlocked};
+        // Batch 19 history rides the same economy write below: this branch
+        // runs once on the playing->finished transition, so re-polling or
+        // re-settling a finished room never appends a second entry. Rank
+        // counts every seat (bots included), ties sharing the rank; a
+        // leaver is recorded honestly as left and not won, with the gold
+        // and rating delta they actually settled for.
+        e.history=[{at:now,won,left:!current,score:seats[p.index].score,
+          rank:1+seats.filter(seat=>seat.score>seats[p.index].score).length,
+          target:Number.isFinite(state.target)?state.target:r.target,
+          pace:r.pace==='fast'?'fast':'normal',
+          gold:gold+batch12.missionGold,ratingDelta,
+          players:seats.filter((_,seat)=>seat!==p.index).map(seat=>({...seat}))},
+          ...e.history].slice(0,HISTORY_MAX);
         saveEconomy(tx,doc.ref,account);
       }
       r.progressionByUid=progressionByUid;
@@ -665,7 +691,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       return {profile:{...safeProfile(user,now,true),age:user.age||0,showAge:user.showAge===true,
         profileComplete:completeProfile(user),points:account.value.points,gold:account.value.gold,
         ...presenceFor(uid,now,uid,user,true),
-        progress:progressView(account.value,now)}};
+        progress:progressView(account.value,now),history:historyView(account.value)}};
     }
     if(op==='profile'){
       keys(d,['name','age','country','gender','avatar','initialize','complete','showAge']);
@@ -696,7 +722,9 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       tx.set(ref(`searchIds/${searchId}`),{uid,createdAt:stamp(now)});
       tx.set(doc.ref,{...p,...(!doc.exists?{contacts:[]}:{}),economy:account.value},{merge:true});
       for(const legacy of account.legacy)tx.delete(legacy.ref);
-      return {profile:{...safeProfile(p,now,true),age:p.age,showAge:p.showAge,profileComplete:p.profileComplete,points:account.value.points,gold:account.value.gold,progress:progressView(account.value,now)}};
+      // Self-only reply (the caller's own edit), so history may ride here
+      // exactly as in ownProfile; publicProfile never carries it.
+      return {profile:{...safeProfile(p,now,true),age:p.age,showAge:p.showAge,profileComplete:p.profileComplete,points:account.value.points,gold:account.value.gold,progress:progressView(account.value,now),history:historyView(account.value)}};
     }
     if(op==='publicProfile'){
       keys(d,['uid']);if(!id(d.uid))fail('invalid-argument','معرّف لاعب غير صالح');

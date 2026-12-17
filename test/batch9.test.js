@@ -128,7 +128,7 @@ test('economy normalization defaults, clamps and repairs corrupt values',()=>{
     rating:1000,ratedGames:0,winStreak:0,bestWinStreak:0,bestScore:0,
     dailyDay:'',dailyStreak:0,lastRatedKey:'',lastRatedDay:'',lastRatedCount:0,
     missionDay:'',missionPlay:0,missionRounds:0,missionHuman:0,missionPaidMask:0,
-    roundsWon:0,flawlessWins:0,humanGames:0,friendGames:0,bestDailyStreak:0,achMask:0});
+    roundsWon:0,flawlessWins:0,humanGames:0,friendGames:0,bestDailyStreak:0,achMask:0,history:[]});
   const corrupt=normalizeEconomy({gold:-5,owned:'emerald',points:NaN,wins:'3',games:4.9,
     rating:99999,ratedGames:-1,winStreak:2,bestWinStreak:1,bestScore:-3,
     dailyDay:'2026-02-30',dailyStreak:5,lastRatedKey:'!!',lastRatedDay:'junk',lastRatedCount:9,
@@ -137,7 +137,7 @@ test('economy normalization defaults, clamps and repairs corrupt values',()=>{
     rating:1800,ratedGames:0,winStreak:2,bestWinStreak:2,bestScore:0,
     dailyDay:'',dailyStreak:0,lastRatedKey:'',lastRatedDay:'',lastRatedCount:0,
     missionDay:'',missionPlay:0,missionRounds:0,missionHuman:0,missionPaidMask:0,
-    roundsWon:0,flawlessWins:0,humanGames:0,friendGames:0,bestDailyStreak:0,achMask:0});
+    roundsWon:0,flawlessWins:0,humanGames:0,friendGames:0,bestDailyStreak:0,achMask:0,history:[]});
   assert.equal(normalizeEconomy({rating:12}).rating,600);
   assert.equal(normalizeEconomy({rating:'high'}).rating,1000);
   assert.deepEqual(normalizeEconomy({owned:['emerald','emerald',42,'royal']}).owned,['emerald','royal']);
