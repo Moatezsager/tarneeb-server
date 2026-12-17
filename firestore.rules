@@ -2,12 +2,12 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() { return request.auth != null; }
-    function member(roomId) {
-      return signedIn() && get(/databases/$(database)/documents/rooms/$(roomId)).data.protocolVersion in [2, 3]
-        && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.memberUids;
-    }
     // All mutations go through the authenticated, validated server transactions.
-    // Legacy rooms are deliberately unreadable: they may contain passwords and all hands.
+    // Room documents are never client-readable, members included: the server
+    // reply filters fields (kickedUids, chatCooldown, progressionByUid,
+    // memberUids) that a direct document read would expose whole, and legacy
+    // protocol-2 rooms may contain passwords and all hands. The client takes
+    // room state only from the server poll.
     match /users/{uid} {
       allow get: if signedIn() && request.auth.uid == uid;
       match /friends/{friendId} { allow read: if signedIn() && request.auth.uid == uid; }
@@ -19,7 +19,6 @@ service cloud.firestore {
     match /roomInvites/{id} {
       allow read: if signedIn() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
     }
-    match /rooms/{roomId} { allow get: if member(roomId); }
     match /{document=**} { allow read, write: if false; }
   }
 }
