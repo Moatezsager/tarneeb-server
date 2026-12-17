@@ -22,6 +22,9 @@ const UPGRADE_MESSAGE='إصدار اللعبة قديم؛ حدّث اللعبة 
 // The hub sends a presence heartbeat every 3 minutes; the previous 150s window
 // showed a seated player as offline for 30s between beats. Keep a margin.
 const ONLINE_MS=200000;
+// Batch 13 spectating: public unlocked tables only, a small in-memory
+// audience per room, and a poll cadence the client is told to keep.
+const MAX_SPECTATORS=20,SPECTATOR_POLL_MS=3000,SPECTATOR_TTL_MS=15000;
 const CATALOG=[
   {id:'emerald',kind:'frame',name:'إطار الزمرد',price:100},
   {id:'royal',kind:'frame',name:'الإطار الملكي',price:250},
@@ -216,6 +219,45 @@ function reply(room,state,uid,now){
   }
   return out;
 }
+// Batch 13 spectator view, built field by field from what is already
+// public at the table: seats, scores, announced bids, the cards played in
+// the current and previous trick, and hand sizes. Hands, exposed cards,
+// swap previews, legal moves, available bids, chat, member/kicked lists,
+// progression and player uids never enter it. The engine message is also
+// excluded: a swap message names the exposed cards, which are still in
+// hands. A second account watching its own match learns nothing new.
+function spectatorView(room,state,now,spectators){
+  const seats=Array.from({length:4},(_,index)=>{
+    const p=(room.players||[]).find(player=>player.index===index);
+    return p?{index,name:p.name,avatar:p.avatar,...cosmetics(p),country:p.country||'',
+      human:true,status:p.status||'connected'}
+      :{index,name:state.names?.[index]||'بوت',avatar:'avatar_1',frame:'',effect:'',
+        country:'',human:false,status:'connected'};
+  });
+  const view={phase:state.phase,round:state.round,target:state.target,
+    scores:[...state.scores],bids:[...state.bids],taken:[...state.taken],
+    trick:[...state.trick],last_trick:[...state.last_trick],last_winner:state.last_winner,
+    lead:state.lead,current:state.current,dealer:state.dealer,king:state.king,
+    tricks:state.tricks,broken:state.broken===true,winner:state.winner,
+    hand_counts:state.hands.map(hand=>hand.length),names:[...state.names],
+    trap:[...(state.trap||[-1,-1])],
+    results:(state.results||[]).map(r=>({player:r.player,bid:r.bid,taken:r.taken,change:r.change,score:r.score})),
+    humans:seats.map(seat=>seat.human&&seat.status==='connected'),
+    autopilot:Array.isArray(state.idleStreak)&&state.idleStreak.length===4
+      ?state.idleStreak.map(n=>n>=AUTOPILOT_AFTER):[false,false,false,false],
+    presentation:state.presentation||'',
+    presentation_remaining:Math.max(0,((state.presentationUntil||0)-now)/1000),
+    turn_remaining:Math.max(0,((state.turnDueAt||0)-now)/1000),
+    revision:state.revision};
+  return {spectating:true,pollAfterMs:SPECTATOR_POLL_MS,serverTime:now,
+    room:{_id:room._id,hostName:room.hostName,status:room.status,isPublic:true,locked:false,
+      mode:room.mode,target:room.target,difficulty:room.difficulty,
+      pace:room.pace==='fast'?'fast':'normal',players:seats.filter(seat=>seat.human),
+      seats,botSeats:[...(room.botSeats||[])],spectators,
+      createdAt:room.createdAt.toMillis(),updatedAt:room.updatedAt.toMillis(),
+      expiresAt:room.expiresAt.toMillis()},
+    view};
+}
 function createService(rawDb, clock=Date.now, notifications, options={}){
   // Batch 11: every Firestore operation in this process is counted toward
   // the free-plan budget estimate; server.js shares one quota across
@@ -242,6 +284,19 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
   // same assumption as rateLimits/presence above; a second instance would
   // need shared state before this cache could stay authoritative.
   const liveRooms=new Map(), roomQueues=new Map(), loadMiss=new Map();
+  // Batch 13 presence: last authenticated operation per user, memory only.
+  // No presence writes and no profile reads for the friends list; the hub
+  // heartbeat (3 min) and room polls keep it fresh inside ONLINE_MS.
+  // Accuracy limit: after a restart everyone reads offline until their
+  // next operation or heartbeat, and in_match only covers rooms live in
+  // this process (a playing room nobody has polled since restart reads
+  // as plain online/offline until a member or spectator loads it).
+  const lastActivityByUid=new Map();
+  // Spectator sessions per room: roomId -> Map(uid -> {at,checkedAt,
+  // denied,payload}). Memory only, zero Firestore writes; a session that
+  // stops polling expires after SPECTATOR_TTL_MS.
+  const spectatorRooms=new Map();
+  let spectateListCache=null;
   const userInFlight=new Map(), deletionCache=new Map();
   let creationWindow={minute:-1,count:0};
   const serviceStartedAt=clock();
@@ -263,6 +318,41 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
   }
   function presenceAt(roomId,secret,uid){
     return Math.max(secret?.presence?.[uid]||0,roomPresence.get(roomId)?.get(uid)?.at||0);
+  }
+  function noteActivity(uid,now){
+    lastActivityByUid.delete(uid);lastActivityByUid.set(uid,now);
+    while(lastActivityByUid.size>10000)lastActivityByUid.delete(lastActivityByUid.keys().next().value);
+  }
+  // Friend/self presence for display: 'in_match' from live rooms,
+  // 'online' from recent activity (or a fresh profile heartbeat when the
+  // caller already read that profile), else 'offline'. spectateRoomId is
+  // only set for a public unlocked playing table the caller may watch;
+  // the spectate op re-checks blocks and kicks at admission.
+  function presenceFor(targetUid,now,callerUid,callerProfile,fallbackOnline=false){
+    for(const entry of liveRooms.values()){
+      const r=entry.r;
+      if(r.status!=='playing'||!r.memberUids.includes(targetUid))continue;
+      const watchable=r.isPublic===true&&!r.locked&&callerUid!==targetUid&&
+        !r.memberUids.includes(callerUid)&&!(r.kickedUids||[]).includes(callerUid)&&
+        !(callerProfile&&hasBlocked(callerProfile,targetUid));
+      return {presence:'in_match',spectateRoomId:watchable?r._id:''};
+    }
+    const online=fallbackOnline||now-(lastActivityByUid.get(targetUid)||0)<=ONLINE_MS;
+    return {presence:online?'online':'offline',spectateRoomId:''};
+  }
+  const withPresence=(item,targetUid,now,callerUid,callerProfile,fallbackOnline)=>{
+    const {presence,spectateRoomId}=presenceFor(targetUid,now,callerUid,callerProfile,fallbackOnline);
+    return {...item,presence,status:presence==='offline'?'offline':'online',spectateRoomId};
+  };
+  function spectatorCount(roomId,now){
+    const room=spectatorRooms.get(roomId);if(!room)return 0;
+    let count=0;
+    for(const [spectator,session] of room){
+      if(now-session.at>SPECTATOR_TTL_MS)room.delete(spectator);
+      else if(!session.denied)count++;
+    }
+    if(!room.size)spectatorRooms.delete(roomId);
+    return count;
   }
   function pollSnapshot(roomId,now){
     const cached=pollCache.get(roomId);
@@ -541,6 +631,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       if(!user.economy)saveEconomy(tx,ref(`users/${uid}`),account);
       return {profile:{...safeProfile(user,now,true),age:user.age||0,showAge:user.showAge===true,
         profileComplete:completeProfile(user),points:account.value.points,gold:account.value.gold,
+        ...presenceFor(uid,now,uid,user,true),
         progress:progressView(account.value,now)}};
     }
     if(op==='profile'){
@@ -577,9 +668,9 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
     if(op==='publicProfile'){
       keys(d,['uid']);if(!id(d.uid))fail('invalid-argument','معرّف لاعب غير صالح');
       const p=await profile(tx,d.uid),account=await economy(tx,db,d.uid,p);
-      let relationship='self',requestId;
+      let relationship='self',requestId,own=p;
       if(d.uid!==uid){
-        const own=(await tx.get(ref(`users/${uid}`))).data()||{};
+        own=(await tx.get(ref(`users/${uid}`))).data()||{};
         if(hasBlocked(own,d.uid)||hasBlocked(p,uid))fail('permission-denied','الملف غير متاح');
         relationship=await hasFriend(tx,db,uid,own,d.uid)?'friends':'none';
         if(relationship==='none'){
@@ -594,7 +685,11 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       // Exact last-seen and the search handle are friend/self data; others
       // only learn online vs offline from status.
       const full=relationship==='self'||relationship==='friends';
-      return {profile:{...safeProfile(p,now,full),...(full?{lastSeenAt:seen.lastSeenAt}:{}),...(d.uid===uid?{age:p.age}:{}),points,games,wins,progress},relationship,requestId};
+      // In-match presence and a watchable table are friend/self data;
+      // everyone else keeps the old online/offline status only.
+      const presence=full?presenceFor(d.uid,now,uid,own,seen.online)
+        :{presence:seen.status,spectateRoomId:''};
+      return {profile:{...safeProfile(p,now,full),...(full?{lastSeenAt:seen.lastSeenAt}:{}),...(d.uid===uid?{age:p.age}:{}),points,games,wins,...presence,progress},relationship,requestId};
     }
     if(op==='claimDaily'){
       // One gold claim per Libya day. The mutation receipt plus the
@@ -656,22 +751,76 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
     if(op==='friends'||op==='requests'||op==='invites'){
       keys(d,['cursor']);
       if(d.cursor&&!id(d.cursor))fail('invalid-argument','صفحة غير صالحة');
+      let me=null;
       if(op==='friends'){
-        const user=await profile(tx,uid),state=await contacts(tx,db,uid,user);
+        me=await profile(tx,uid);
+        const state=await contacts(tx,db,uid,me);
         if(state){
-          if(!Array.isArray(user.contacts))saveContacts(tx,db,uid,state);
+          if(!Array.isArray(me.contacts))saveContacts(tx,db,uid,state);
           const page=state.items.filter(friend=>!d.cursor||friend.uid>d.cursor).sort((a,b)=>a.uid<b.uid?-1:1).slice(0,31);
-          return {items:page.slice(0,30).map(friend=>({...friend,_id:friend.uid})),cursor:page.length>30?page[29].uid:''};
+          // Presence rides on memory only: zero extra reads per page.
+          const items=page.slice(0,30).filter(friend=>!hasBlocked(me,friend.uid))
+            .map(friend=>withPresence({...friend,_id:friend.uid},friend.uid,now,uid,me));
+          return {items,cursor:page.length>30?page[29].uid:''};
         }
       }
       const collection=op==='friends'?db.collection(`users/${uid}/friends`):db.collection(op==='requests'?'friendRequests':'roomInvites');
       let q=op==='friends'?collection:collection.where('toUid','==',uid).where('status','==','pending');q=q.orderBy('__name__');
       if(d.cursor)q=q.startAfter(d.cursor);const docs=await tx.get(q.limit(30));
       let items=docs.docs.map(x=>({...x.data(),_id:x.id}));
-      if(op==='friends'&&items.length){const profiles=await tx.getAll(...items.map(x=>ref(`users/${x.uid}`)));items=items.map((f,i)=>profiles[i].exists?{...safeProfile(profiles[i].data(),now,true),uid:f.uid,_id:f._id}:f);}
+      if(op==='friends'&&items.length){const profiles=await tx.getAll(...items.map(x=>ref(`users/${x.uid}`)));items=items.map((f,i)=>profiles[i].exists?{...safeProfile(profiles[i].data(),now,true),uid:f.uid,_id:f._id}:f);
+        items=items.filter(friend=>!hasBlocked(me,friend.uid))
+          .map(friend=>withPresence(friend,friend.uid,now,uid,me));}
       if(op==='requests')items=items.filter(x=>x.createdAt?.toMillis()>now-7*24*HOUR&&(!x.expiresAt||x.expiresAt.toMillis()>now));
       if(op==='invites')items=items.filter(x=>x.expiresAt?.toMillis()>now);
       return {items:items.map(x=>({...x,createdAt:x.createdAt?.toMillis()||0,updatedAt:x.updatedAt?.toMillis()||0,expiresAt:x.expiresAt?.toMillis()||0})),cursor:docs.size===30?docs.docs.at(-1).id:''};
+    }
+    if(op==='social'){
+      // One read for the friends/invites screens and the home badge:
+      // incoming and outgoing friend requests and room invites, newest
+      // first, each list capped at 30 (counts are the capped lengths).
+      // Incoming uses the existing toUid+status indexes; outgoing is a
+      // single-field fromUid query filtered in memory, so no new index
+      // has to be deployed. Senders/recipients the caller blocked are
+      // hidden. Typical cost is 1 profile read plus the pending docs
+      // themselves; zero writes.
+      keys(d,[]);
+      const me=await profile(tx,uid);
+      const pendingInvite=doc=>doc.data()?.status==='pending'&&doc.data().expiresAt?.toMillis()>now;
+      const byNewest=(a,b)=>b.createdAt-a.createdAt;
+      const requestItem=(doc,outgoing)=>{
+        const x=doc.data();
+        return outgoing
+          ?{_id:doc.id,toUid:x.toUid,toName:x.toName||'لاعب',toAvatar:x.toAvatar||'avatar_1',
+            toCountry:x.toCountry||'',createdAt:x.createdAt?.toMillis()||0,expiresAt:x.expiresAt?.toMillis()||0}
+          :{_id:doc.id,fromUid:x.fromUid,fromName:x.fromName||'لاعب',fromAvatar:x.fromAvatar||'avatar_1',
+            fromCountry:x.fromCountry||'',fromSearchId:x.fromSearchId||'',
+            createdAt:x.createdAt?.toMillis()||0,expiresAt:x.expiresAt?.toMillis()||0};
+      };
+      const inviteItem=(doc,outgoing)=>{
+        const x=doc.data();
+        return outgoing
+          ?{_id:doc.id,toUid:x.toUid,toName:x.toName||'لاعب',toAvatar:x.toAvatar||'avatar_1',
+            roomId:x.roomId,roomCode:x.roomCode,createdAt:x.createdAt?.toMillis()||0,expiresAt:x.expiresAt?.toMillis()||0}
+          :{_id:doc.id,fromUid:x.fromUid,fromName:x.fromName||'لاعب',fromAvatar:x.fromAvatar||'avatar_1',
+            roomId:x.roomId,roomCode:x.roomCode,createdAt:x.createdAt?.toMillis()||0,expiresAt:x.expiresAt?.toMillis()||0};
+      };
+      const requestsInDocs=await tx.get(db.collection('friendRequests').where('toUid','==',uid).where('status','==','pending').orderBy('__name__').limit(30));
+      const requestsOutDocs=await tx.get(db.collection('friendRequests').where('fromUid','==',uid).limit(30));
+      const invitesInDocs=await tx.get(db.collection('roomInvites').where('toUid','==',uid).where('status','==','pending').orderBy('__name__').limit(30));
+      const invitesOutDocs=await tx.get(db.collection('roomInvites').where('fromUid','==',uid).limit(30));
+      const requestsIn=requestsInDocs.docs.filter(doc=>pendingRequest(doc,now)&&!hasBlocked(me,doc.data().fromUid))
+        .map(doc=>requestItem(doc,false)).sort(byNewest);
+      const requestsOut=requestsOutDocs.docs.filter(doc=>pendingRequest(doc,now)&&!hasBlocked(me,doc.data().toUid))
+        .map(doc=>requestItem(doc,true)).sort(byNewest);
+      const invitesIn=invitesInDocs.docs.filter(doc=>pendingInvite(doc)&&!hasBlocked(me,doc.data().fromUid))
+        .map(doc=>inviteItem(doc,false)).sort(byNewest);
+      const invitesOut=invitesOutDocs.docs.filter(doc=>pendingInvite(doc)&&!hasBlocked(me,doc.data().toUid))
+        .map(doc=>inviteItem(doc,true)).sort(byNewest);
+      const counts={requestsIn:requestsIn.length,requestsOut:requestsOut.length,
+        invitesIn:invitesIn.length,invitesOut:invitesOut.length};
+      counts.badge=counts.requestsIn+counts.invitesIn;
+      return {counts,requestsIn,requestsOut,invitesIn,invitesOut,serverTime:now};
     }
     if(op==='requestFriend'){
       keys(d,['toUid']);if(!id(d.toUid)||d.toUid===uid)fail('invalid-argument','اختر لاعبًا آخر');
@@ -681,7 +830,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       const [req,reverse]=await tx.getAll(ref(`friendRequests/${reqId}`),ref(`friendRequests/${hash(`${d.toUid}:${uid}`)}`));
       if(pendingRequest(reverse,now))fail('already-exists','لديك طلب وارد من هذا اللاعب؛ اقبله من الطلبات');if(pendingRequest(req,now))return {status:'pending'};
       if(req.exists&&now-req.data().createdAt.toMillis()<60000)fail('resource-exhausted','انتظر قليلًا قبل إعادة إرسال الطلب');
-      tx.set(ref(`friendRequests/${reqId}`),{fromUid:uid,toUid:d.toUid,fromName:me.name,fromAvatar:me.avatar,fromSearchId:me.searchId,fromCountry:me.country,toName:to.name,status:'pending',createdAt:stamp(now),expiresAt:stamp(now+7*24*HOUR)});
+      tx.set(ref(`friendRequests/${reqId}`),{fromUid:uid,toUid:d.toUid,fromName:me.name,fromAvatar:me.avatar,fromSearchId:me.searchId,fromCountry:me.country,toName:to.name,toAvatar:to.avatar,toCountry:to.country,status:'pending',createdAt:stamp(now),expiresAt:stamp(now+7*24*HOUR)});
       notify(d.toUid,{kind:'requests',name:me.name});return {status:'pending'};
     }
     if(op==='answerFriend'){
@@ -890,8 +1039,18 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       const inviteId=hash(`${d.roomId}:${uid}:${d.toUid}`);
       const existing=await tx.get(ref(`roomInvites/${inviteId}`));
       if(existing.data()?.status==='pending'&&existing.data().expiresAt?.toMillis()>now)return {status:'pending'};
-      tx.set(existing.ref,{fromUid:uid,toUid:d.toUid,fromName:me.name,fromAvatar:me.avatar,roomId:d.roomId,roomCode:r.code,status:'pending',createdAt:stamp(now),expiresAt:stamp(now+10*60000)});
+      tx.set(existing.ref,{fromUid:uid,toUid:d.toUid,fromName:me.name,fromAvatar:me.avatar,toName:to.name,toAvatar:to.avatar,roomId:d.roomId,roomCode:r.code,status:'pending',createdAt:stamp(now),expiresAt:stamp(now+10*60000)});
       notify(d.toUid,{kind:'invites',name:me.name});return {status:'pending'};
+    }
+    if(op==='cancelInvite'){
+      // Withdraw a sent room invite; idempotent like cancelFriend, so a
+      // retry after a lost response cannot fail or resurrect anything.
+      keys(d,['roomId','toUid']);if(!id(d.roomId)||!id(d.toUid))fail('invalid-argument','دعوة غير صالحة');
+      const invite=await tx.get(ref(`roomInvites/${hash(`${d.roomId}:${uid}:${d.toUid}`)}`));
+      if(invite.exists&&invite.data().fromUid===uid&&invite.data().status==='pending'){
+        tx.delete(invite.ref);notify(d.toUid,{kind:'invites'});
+      }
+      return {status:'cancelled'};
     }
     if(op==='joinRoom'||op==='answerInvite'){
       keys(d,op==='joinRoom'?['code','password']:['inviteId','accept']);let invitation=null;
@@ -1155,7 +1314,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
     }
     fail('invalid-argument','عملية غير معروفة');
   }
-  const readOps=new Set(['poll','search','friends','requests','invites','listRooms','activeRoom','presence','ownProfile','publicProfile','store','leaderboard','blockedList']);
+  const readOps=new Set(['poll','search','friends','requests','invites','social','spectate','spectateRooms','spectateLeave','listRooms','activeRoom','presence','ownProfile','publicProfile','store','leaderboard','blockedList']);
   // Mutations that are safe to repeat without an idempotency receipt, so a
   // client retry after a lost response cannot double-apply them:
   // move is guarded by expectedRevision (a retry fails precondition and the
@@ -1164,7 +1323,93 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
   // rejoin, and cancel/removeFriend delete already-deleted relations.
   // Economy, gold, purchases, room creation, chat and admin-adjacent
   // operations keep their receipts.
-  const receiptlessOps=new Set(['move','fillBots','readyRound','nextRound','leave','joinRoom','cancelFriend','removeFriend','quickMatch']);
+  const receiptlessOps=new Set(['move','fillBots','readyRound','nextRound','leave','joinRoom','cancelFriend','cancelInvite','removeFriend','quickMatch']);
+  // Batch 13 spectating. Read-only and seatless: the spectator never
+  // advances the game, chats, votes or writes anything; member polls
+  // remain the only clock. Admission checks blocks in both directions
+  // (caller profile plus seated profiles, at most 5 reads) and re-checks
+  // every 60s, so a block during spectating ends it within a minute.
+  // Steady-state polls on a live room cost zero Firestore reads/writes.
+  async function executeSpectate(uid,d){
+    keys(d,['roomId']);if(!id(d.roomId))fail('invalid-argument','رمز غرفة غير صالح');
+    const now=clock(),roomId=d.roomId;
+    let room=spectatorRooms.get(roomId);
+    let session=room?.get(uid);
+    if(session&&now-session.at> SPECTATOR_TTL_MS){room.delete(uid);session=undefined;}
+    if(session?.denied&&now-session.checkedAt<60000){
+      session.at=now;fail('permission-denied','هذه الطاولة غير متاحة للمشاهدة');
+    }
+    if(session?.payload&&now-session.at<1000)return clone(session.payload);
+    let entry=liveRooms.get(roomId),r,state;
+    if(entry){r=entry.r;state=entry.state;}
+    else{
+      // Shared 5s snapshot bounds cold-room reads across all spectators.
+      const docs=await pollSnapshot(roomId,now);
+      if(!docs[0].exists)fail('not-found','الغرفة غير موجودة');
+      r=docs[0].data();
+      const secret=docs[1]?.data();
+      state=secret?.state?JSON.parse(secret.state):null;
+      if(r.status==='playing'&&state&&state.winner<0){
+        entry=await loadLive(roomId,clock(),docs);
+        if(entry){r=entry.r;state=entry.state;}
+      }
+    }
+    if(r.protocolVersion!==VERSION||r.expiresAt.toMillis()<=now)fail('not-found','الغرفة غير موجودة');
+    // Private and password-locked tables are never spectatable, friend
+    // or not; the same message covers blocks and kicks below.
+    if(r.isPublic!==true||r.locked)fail('permission-denied','هذه الطاولة غير متاحة للمشاهدة');
+    if(r.memberUids.includes(uid))fail('permission-denied','أنت لاعب في هذه الطاولة');
+    if((r.kickedUids||[]).includes(uid))fail('permission-denied','هذه الطاولة غير متاحة للمشاهدة');
+    if(r.status==='waiting')fail('failed-precondition','لم تبدأ المباراة بعد');
+    if(!state||(r.status!=='playing'&&r.status!=='finished'))fail('not-found','الغرفة غير موجودة');
+    if((!session||session.denied)&&spectatorCount(roomId,now)>=MAX_SPECTATORS)
+      fail('resource-exhausted','الطاولة ممتلئة بالمشاهدين؛ حاول لاحقًا');
+    if(!session||session.denied||now-session.checkedAt>=60000){
+      const profiles=await db.getAll(ref(`users/${uid}`),...r.memberUids.map(member=>ref(`users/${member}`)));
+      const me=profiles[0].data();
+      if(!me||me.deleting||me.uid!==uid)fail('permission-denied','الملف غير متاح');
+      const blocked=r.memberUids.some(member=>hasBlocked(me,member))||
+        profiles.slice(1).some(doc=>doc.exists&&hasBlocked(doc.data(),uid));
+      // spectatorCount may have pruned and unregistered the old map
+      // while expiring sessions; always register the map we write into.
+      if(!room||spectatorRooms.get(roomId)!==room){
+        room=room||new Map();spectatorRooms.set(roomId,room);
+        while(spectatorRooms.size>512)spectatorRooms.delete(spectatorRooms.keys().next().value);
+      }
+      if(blocked){
+        room.set(uid,{at:now,checkedAt:now,denied:true,payload:null});
+        fail('permission-denied','هذه الطاولة غير متاحة للمشاهدة');
+      }
+      session={at:now,checkedAt:now,denied:false,payload:null};
+      room.set(uid,session);
+    }
+    session.at=now;
+    session.payload=spectatorView(r,state,now,spectatorCount(roomId,now));
+    return clone(session.payload);
+  }
+  async function executeSpectateRooms(uid,d){
+    // Watchable tables: one bounded scan on the existing rooms index
+    // (protocol+status+isPublic), shared for 10s across callers, then
+    // filtered per caller. A member who blocked the caller is only
+    // caught at spectate admission, which re-checks both directions.
+    keys(d,[]);
+    const now=clock();
+    const me=(await ref(`users/${uid}`).get()).data();
+    if(!me||me.deleting||me.uid!==uid)fail('permission-denied','الملف غير متاح');
+    if(!spectateListCache||now>=spectateListCache.until){
+      const docs=await db.collection('rooms').where('protocolVersion','==',VERSION)
+        .where('status','==','playing').where('isPublic','==',true).orderBy('__name__').limit(20).get();
+      spectateListCache={until:now+10000,rooms:docs.docs.map(doc=>doc.data())};
+    }
+    const items=spectateListCache.rooms
+      .filter(r=>r.expiresAt.toMillis()>now&&!r.locked&&!r.memberUids.includes(uid)&&
+        !(r.kickedUids||[]).includes(uid)&&!r.memberUids.some(member=>hasBlocked(me,member)))
+      .map(r=>({roomId:r._id,hostName:r.hostName,target:r.target,difficulty:r.difficulty,
+        pace:r.pace==='fast'?'fast':'normal',humans:r.players.length,
+        players:r.players.map(p=>({index:p.index,name:p.name,avatar:p.avatar,...cosmetics(p),country:p.country||''})),
+        spectators:spectatorCount(r._id,now),updatedAt:r.updatedAt.toMillis()}));
+    return {items,serverTime:now,pollAfterMs:10000};
+  }
   async function executeMain(uid,input){
     if(!id(uid))fail('unauthenticated','سجل دخولك أولًا');keys(input,['op','payload','requestId','protocolVersion']);if(input.protocolVersion!==VERSION)fail('upgrade-required',UPGRADE_MESSAGE);
     const op=str(input.op,1,32),d=input.payload??{},mutation=!readOps.has(op);if(mutation&&(!id(input.requestId)||input.requestId.length<16))fail('invalid-argument','معرّف عملية مطلوب');
@@ -1177,7 +1422,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
     const prior=rateLimits.get(uid),rate=prior?.window===window?prior:{window,count:0,sensitive:0};
     if(rate.count>=180||(sensitive&&rate.sensitive>=12))fail('resource-exhausted','طلبات كثيرة؛ انتظر دقيقة');
     rate.count++;if(sensitive)rate.sensitive++;rateLimits.set(uid,rate);
-    lastActivityAt=now;
+    lastActivityAt=now;noteActivity(uid,now);
     // Batch 11 admission: new tables are the first thing sacrificed when
     // the free budget or memory runs low; live matches, polls, moves and
     // economy settlement are never blocked by this gate. Rejection here
@@ -1189,6 +1434,15 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
         fail('resource-exhausted','الخادم تحت ضغط؛ حاول بعد قليل');
       if(creationWindow.minute!==window)creationWindow={minute:window,count:0};
       if(++creationWindow.count>120)fail('resource-exhausted','غرف جديدة كثيرة الآن؛ حاول بعد دقيقة');
+    }
+    if(op==='spectate'&&id(d.roomId))return runLocked(d.roomId,()=>executeSpectate(uid,d));
+    if(op==='spectate')return executeSpectate(uid,d); // validates and fails
+    if(op==='spectateRooms')return executeSpectateRooms(uid,d);
+    if(op==='spectateLeave'){
+      keys(d,['roomId']);if(!id(d.roomId))fail('invalid-argument','رمز غرفة غير صالح');
+      const room=spectatorRooms.get(d.roomId);
+      if(room){room.delete(uid);if(!room.size)spectatorRooms.delete(d.roomId);}
+      return {status:'left'};
     }
     // Batch 10 routing: playing-room operations run on the in-memory entry
     // under a per-room lock; every other room operation first checkpoints
@@ -1414,14 +1668,14 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
   }
   execute.invalidateRoom=roomId=>{
     pollCache.delete(roomId);roomPresence.delete(roomId);
-    liveRooms.delete(roomId);loadMiss.delete(roomId);
+    liveRooms.delete(roomId);loadMiss.delete(roomId);spectatorRooms.delete(roomId);
   };
   execute.activityAt=()=>lastActivityAt;
   execute.stats=stats;
   // Diagnostics stay in process memory: they describe cost, never user data.
   execute.diagnostics=()=>({pollCache:pollCache.size,rateLimits:rateLimits.size,
     roomPresence:roomPresence.size,liveRooms:liveRooms.size,
-    roomQueues:roomQueues.size,userInFlight:userInFlight.size,
+    roomQueues:roomQueues.size,userInFlight:userInFlight.size,spectatorRooms:spectatorRooms.size,
     lastCheckpointAt:stats.lastCheckpointAt||0,quota:quota.snapshot(),stats:{...stats}});
   execute.quota=quota;
   // Deploy/restart path: checkpoint every live room before exit so a
@@ -1442,4 +1696,4 @@ async function removeExpired(db,ref,cutoff){
     return true;
   });
 }
-module.exports={createService,VERSION,UPGRADE_MESSAGE,AUTOPILOT_SECONDS,ONLINE_MS,presenceView,advance,reply,removeExpired,publicRoom,PACE,paceOf,progressView};
+module.exports={createService,VERSION,UPGRADE_MESSAGE,AUTOPILOT_SECONDS,ONLINE_MS,MAX_SPECTATORS,SPECTATOR_POLL_MS,presenceView,spectatorView,advance,reply,removeExpired,publicRoom,PACE,paceOf,progressView};
