@@ -45,11 +45,13 @@ function presenceView(p={},now=Date.now()){
   const online=p.status==='online'&&lastSeenAt>now-ONLINE_MS;
   return {online,status:online?'online':'offline',lastSeenAt};
 }
-function safeProfile(p,now=Date.now()){return {uid:p.uid,name:p.name,searchId:p.searchId,country:p.country,gender:p.gender,avatar:p.avatar,...cosmetics(p),points:p.points||0,...(p.showAge===true&&Number.isInteger(p.age)&&p.age>=1&&p.age<=120?{age:p.age}:{}),status:presenceView(p,now).status};}
+// searchId is a contact handle: only the owner and friends receive it.
+// Everyone else gets name/avatar/country/status (online or offline) only.
+function safeProfile(p,now=Date.now(),full=false){return {uid:p.uid,name:p.name,...(full?{searchId:p.searchId}:{}),country:p.country,gender:p.gender,avatar:p.avatar,...cosmetics(p),points:p.points||0,...(p.showAge===true&&Number.isInteger(p.age)&&p.age>=1&&p.age<=120?{age:p.age}:{}),status:presenceView(p,now).status};}
 function player(p,index){return {uid:p.uid,name:p.name,avatar:p.avatar,...cosmetics(p),country:p.country,index,status:'connected'};}
 // joinable/full count humans only: a waiting room filled with bots still
 // accepts a human who replaces a bot seat, exactly as joinRoom allows.
-function publicRoom(r){const {secret,gameState,chatCooldown,chat,botReaction,...data}=r;const humans=(r.players||[]).length;return {...data,full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
+function publicRoom(r){const {secret,gameState,chatCooldown,chat,botReaction,memberUids,kickedUids,rematchVotes,rematchUntil,...data}=r;const humans=(r.players||[]).length;return {...data,full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
 const scryptAsync=promisify(scrypt);
 async function passwordHash(password,salt){return (await scryptAsync(password,salt,32)).toString('hex');}
 function gate(state,kind,ms,now){state.presentation=kind;state.presentationUntil=now+ms;state.turnDueAt=now+ms;}
@@ -211,7 +213,7 @@ function createService(db, clock=Date.now, notifications){
       if(user?.uid!==uid||typeof user.profileComplete!=='boolean'||!/^[A-Z0-9-]{3,32}$/.test(user.searchId??''))fail('not-found','ملف اللاعب يحتاج تهيئة');
       const account=await economy(tx,db,uid,user);
       if(!user.economy)saveEconomy(tx,ref(`users/${uid}`),account);
-      return {profile:{...safeProfile(user,now),age:user.age||0,showAge:user.showAge===true,
+      return {profile:{...safeProfile(user,now,true),age:user.age||0,showAge:user.showAge===true,
         profileComplete:completeProfile(user),points:account.value.points,gold:account.value.gold}};
     }
     if(op==='profile'){
@@ -237,7 +239,7 @@ function createService(db, clock=Date.now, notifications){
       tx.set(ref(`searchIds/${searchId}`),{uid,createdAt:stamp(now)});
       tx.set(doc.ref,{...p,...(!doc.exists?{contacts:[]}:{}),economy:account.value},{merge:true});
       for(const legacy of account.legacy)tx.delete(legacy.ref);
-      return {profile:{...safeProfile(p,now),age:p.age,showAge:p.showAge,profileComplete:p.profileComplete,points:account.value.points,gold:account.value.gold}};
+      return {profile:{...safeProfile(p,now,true),age:p.age,showAge:p.showAge,profileComplete:p.profileComplete,points:account.value.points,gold:account.value.gold}};
     }
     if(op==='publicProfile'){
       keys(d,['uid']);if(!id(d.uid))fail('invalid-argument','معرّف لاعب غير صالح');
@@ -254,7 +256,10 @@ function createService(db, clock=Date.now, notifications){
         }
       }
       const {points,games,wins}=account.value,seen=presenceView(p,now);
-      return {profile:{...safeProfile(p,now),lastSeenAt:seen.lastSeenAt,...(d.uid===uid?{age:p.age}:{}),points,games,wins},relationship,requestId};
+      // Exact last-seen and the search handle are friend/self data; others
+      // only learn online vs offline from status.
+      const full=relationship==='self'||relationship==='friends';
+      return {profile:{...safeProfile(p,now,full),...(full?{lastSeenAt:seen.lastSeenAt}:{}),...(d.uid===uid?{age:p.age}:{}),points,games,wins},relationship,requestId};
     }
     if(['store','buyItem','equipItem'].includes(op)){
       keys(d,op==='store'?[]:op==='equipItem'?['itemId','slot']:['itemId']);const p=await profile(tx,uid);
@@ -308,7 +313,7 @@ function createService(db, clock=Date.now, notifications){
       let q=op==='friends'?collection:collection.where('toUid','==',uid).where('status','==','pending');q=q.orderBy('__name__');
       if(d.cursor)q=q.startAfter(d.cursor);const docs=await tx.get(q.limit(30));
       let items=docs.docs.map(x=>({...x.data(),_id:x.id}));
-      if(op==='friends'&&items.length){const profiles=await tx.getAll(...items.map(x=>ref(`users/${x.uid}`)));items=items.map((f,i)=>profiles[i].exists?{...safeProfile(profiles[i].data(),now),uid:f.uid,_id:f._id}:f);}
+      if(op==='friends'&&items.length){const profiles=await tx.getAll(...items.map(x=>ref(`users/${x.uid}`)));items=items.map((f,i)=>profiles[i].exists?{...safeProfile(profiles[i].data(),now,true),uid:f.uid,_id:f._id}:f);}
       if(op==='requests')items=items.filter(x=>x.createdAt?.toMillis()>now-7*24*HOUR&&(!x.expiresAt||x.expiresAt.toMillis()>now));
       if(op==='invites')items=items.filter(x=>x.expiresAt?.toMillis()>now);
       return {items:items.map(x=>({...x,createdAt:x.createdAt?.toMillis()||0,updatedAt:x.updatedAt?.toMillis()||0,expiresAt:x.expiresAt?.toMillis()||0})),cursor:docs.size===30?docs.docs.at(-1).id:''};

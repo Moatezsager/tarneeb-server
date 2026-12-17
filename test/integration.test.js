@@ -83,7 +83,7 @@ test('disconnected host migrates, inactive waiting seats expire and can reconnec
   now+=46000;let reply=await call('member','poll',{roomId});
   assert.equal(reply.room.hostId,'member');assert.equal(reply.room.players.find(p=>p.uid==='leader').status,'disconnected');
   now+=75000;reply=await call('member','poll',{roomId});
-  assert.deepEqual(reply.room.memberUids,['member']);assert.equal((await call('leader','activeRoom')).roomId,'');
+  assert.deepEqual(reply.room.players.map(p=>p.uid),['member']);assert(!('memberUids' in reply.room));assert.equal((await call('leader','activeRoom')).roomId,'');
   await call('leader','joinRoom',{code,password:''});reply=await call('member','poll',{roomId});
   assert.equal(reply.room.players.length,2);assert.equal(new Set(reply.room.players.map(p=>p.index)).size,2);
   await call('member','fillBots',{roomId});
@@ -195,7 +195,7 @@ test('deployed-rule candidate denies direct mutations, private state and legacy 
 test('profile visibility, last seen and cancelling requests preserve relationship state',{skip:!enabled},async()=>{
   for(const uid of ['profile-a','profile-b','profile-c'])await call(uid,'profile',{name:uid,age:27,gender:'female',country:'LY',avatar:'avatar_2',complete:true});
   let view=await call('profile-a','publicProfile',{uid:'profile-b'});
-  assert(!('age' in view.profile));assert.equal(view.profile.gender,'female');assert.equal(typeof view.profile.lastSeenAt,'number');
+  assert(!('age' in view.profile));assert.equal(view.profile.gender,'female');assert(!('lastSeenAt' in view.profile),'non-friends get no exact last seen');assert(!('searchId' in view.profile),'non-friends get no search handle');
   await reject(call('profile-b','profile',{showAge:'true'}),'invalid-argument');
   await call('profile-b','profile',{showAge:true});
   assert.equal((await call('profile-a','publicProfile',{uid:'profile-b'})).profile.age,27);
@@ -206,7 +206,7 @@ test('profile visibility, last seen and cancelling requests preserve relationshi
   assert.equal((await call('profile-b','publicProfile',{uid:'profile-b'})).profile.age,27);
   await call('profile-b','presence',{online:false});
   view=await call('profile-a','publicProfile',{uid:'profile-b'});
-  assert.equal(view.profile.status,'offline');assert.equal(view.profile.lastSeenAt,now);
+  assert.equal(view.profile.status,'offline');assert(!('lastSeenAt' in view.profile));
   await call('profile-a','requestFriend',{toUid:'profile-b'});
   await call('profile-c','cancelFriend',{toUid:'profile-b'});
   assert.equal((await call('profile-a','publicProfile',{uid:'profile-b'})).relationship,'pending');
@@ -217,7 +217,8 @@ test('profile visibility, last seen and cancelling requests preserve relationshi
   const request=(await call('profile-b','requests')).items[0];
   await call('profile-b','answerFriend',{requestId:request._id,accept:true});
   await reject(call('profile-a','cancelFriend',{toUid:'profile-b'}),'failed-precondition');
-  assert.equal((await call('profile-a','publicProfile',{uid:'profile-b'})).relationship,'friends');
+  const friendView=await call('profile-a','publicProfile',{uid:'profile-b'});
+  assert.equal(friendView.relationship,'friends');assert.equal(typeof friendView.profile.lastSeenAt,'number');assert.equal(friendView.profile.searchId,(await db.doc('users/profile-b').get()).data().searchId);
   await call('profile-a','requestFriend',{toUid:'profile-c'});
   const racing=(await call('profile-c','requests')).items[0];
   await Promise.allSettled([call('profile-a','cancelFriend',{toUid:'profile-c'}),call('profile-c','answerFriend',{requestId:racing._id,accept:true})]);
