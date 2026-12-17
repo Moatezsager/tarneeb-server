@@ -210,9 +210,18 @@ function createService(db, clock=Date.now, notifications, options={}){
   }
   const profile=async(tx,uid)=>{const s=await tx.get(ref(`users/${uid}`));if(!s.exists)fail('failed-precondition','أكمل ملفك الشخصي أولًا');const p=s.data();if(p.deleting)fail('permission-denied','الحساب قيد الحذف');if(p.uid!==uid)fail('failed-precondition','أعد مزامنة ملفك الشخصي');return p;};
   async function roomData(tx,roomId,allowMissing=false,snapshot){if(!id(roomId))fail('invalid-argument','رمز غرفة غير صالح');const [r,s]=snapshot??await tx.getAll(ref(`rooms/${roomId}`),ref(`roomSecrets/${roomId}`));if(!r.exists&&allowMissing)return null;if(!r.exists||r.data().protocolVersion!==VERSION||!s.exists)fail('not-found','الغرفة غير موجودة أو تحتاج إصدارًا أحدث');if(r.data().expiresAt.toMillis()<=clock())fail('not-found','انتهت صلاحية الغرفة');return [r.data(),s.data(),s.data().state?JSON.parse(s.data().state):null];}
-  async function saveRoom(tx,r,secret,state,now){
-    stats.roomWrites+=2;
-    r.updatedAt=stamp(now);r.expiresAt=stamp(now+(r.status==='finished'?HOUR:6*HOUR));r.revision=(r.revision||0)+1;
+  // parts selects which documents actually changed. A bot/human step only
+  // changes the game state inside roomSecrets, and a waiting-room status or
+  // seat change only changes rooms; writing both for either doubled the
+  // Firestore write cost of every step. The state is still persisted on
+  // every step, so a Render restart loses nothing; the skipped document is
+  // refreshed by the periodic touch (rooms) or before its expiry (secrets).
+  async function saveRoom(tx,r,secret,state,now,parts={room:true,secret:true}){
+    const winnerTransition=state?.winner>=0&&r.status!=='finished';
+    if(winnerTransition)parts={room:true,secret:true};
+    stats.roomWrites+=(parts.room?1:0)+(parts.secret?1:0);
+    const secretExpiresAt=stamp(now+(r.status==='finished'||winnerTransition?HOUR:6*HOUR));
+    if(parts.room){r.updatedAt=stamp(now);r.expiresAt=secretExpiresAt;r.revision=(r.revision||0)+1;}
     if(state?.winner>=0&&r.status!=='finished'){
       // One hour, not five minutes: a winner who disconnects at the final
       // trick still sees the result and reward when they return.
@@ -228,7 +237,7 @@ function createService(db, clock=Date.now, notifications, options={}){
       const players=await tx.getAll(...r.players.map(p=>ref(`users/${p.uid}`)));
       const accounts=await Promise.all(players.map(doc=>economy(tx,db,doc.id,doc.data()||{})));
       tx.set(ref(`roomResults/${r._id}`),{memberUids:r.memberUids,room:result.room,view:result.view,expiresAt:r.expiresAt});
-      tx.set(ref(`rooms/${r._id}`),r);tx.set(ref(`roomSecrets/${r._id}`),{...secret,state:JSON.stringify(state),expiresAt:r.expiresAt});
+      tx.set(ref(`rooms/${r._id}`),r);tx.set(ref(`roomSecrets/${r._id}`),{...secret,state:JSON.stringify(state),expiresAt:secretExpiresAt});
       // Award once in the same transaction as the terminal state; legacy profile points are not trusted.
       for(let i=0;i<players.length;i++){
         const doc=players[i],p=r.players[i],account=accounts[i],won=p.index===state.winner;
@@ -239,7 +248,8 @@ function createService(db, clock=Date.now, notifications, options={}){
       }
       return;
     }
-    tx.set(ref(`rooms/${r._id}`),r);tx.set(ref(`roomSecrets/${r._id}`),{...secret,state:state?JSON.stringify(state):'',expiresAt:r.expiresAt});
+    if(parts.room)tx.set(ref(`rooms/${r._id}`),r);
+    if(parts.secret)tx.set(ref(`roomSecrets/${r._id}`),{...secret,state:state?JSON.stringify(state):'',expiresAt:secretExpiresAt});
   }
   // Leaving a finished room implicitly (create/join elsewhere) removes the
   // seat like leave does and may complete the rematch vote for the rest.
@@ -643,7 +653,7 @@ function createService(db, clock=Date.now, notifications, options={}){
         }
         return reply(r,state,uid,now);
       }
-      let changed=state?.winner>=0;
+      let changed=state?.winner>=0,roomChanged=false,secretChanged=false,stateChanged=changed;
       // Presence is memory-only now: recording it never writes Firestore.
       // Disconnect threshold (45s), waiting-seat pruning (120s) and host
       // transfer keep their exact previous timing on effective presence.
@@ -652,7 +662,7 @@ function createService(db, clock=Date.now, notifications, options={}){
         const entry=roomPresence.get(d.roomId)?.get(p.uid);
         if(entry?.latencyMs>0){p.latencyMs=entry.latencyMs;p.latencyAt=entry.latencyAt;}
         const status=now-presenceAt(d.roomId,secret,p.uid)>45000?'disconnected':'connected';
-        if(p.status!==status){p.status=status;changed=true;}
+        if(p.status!==status){p.status=status;changed=true;roomChanged=true;}
       }
       if(r.status==='waiting'){
         const remaining=r.players.filter(p=>p.uid===uid||now-presenceAt(d.roomId,secret,p.uid)<120000);
@@ -663,7 +673,7 @@ function createService(db, clock=Date.now, notifications, options={}){
           for(const member of Object.keys(secret.presence))if(!keep.has(member))delete secret.presence[member];
           for(const member of [...(roomPresence.get(d.roomId)?.keys()||[])])if(!keep.has(member))roomPresence.get(d.roomId).delete(member);
           for(const member of Object.keys(r.chatCooldown||{}))if(!keep.has(member))delete r.chatCooldown[member];
-          r.players=remaining;r.memberUids=remaining.map(p=>p.uid);changed=true;
+          r.players=remaining;r.memberUids=remaining.map(p=>p.uid);changed=true;roomChanged=true;secretChanged=true;
         }
       }
       // A live room touches updatedAt/expiresAt at most every 2.5 minutes
@@ -671,35 +681,48 @@ function createService(db, clock=Date.now, notifications, options={}){
       const touchDue=r.status!=='finished'&&now-r.updatedAt.toMillis()>150000;
       if(!r.players.some(p=>p.uid===r.hostId&&p.status==='connected')){
         const leader=r.players.find(p=>p.status==='connected');
-        if(leader){r.hostId=leader.uid;r.hostName=leader.name;changed=true;}
+        if(leader){r.hostId=leader.uid;r.hostName=leader.name;changed=true;roomChanged=true;}
       }
+      // advance() mutates the game state, and bot reactions also append to
+      // room.chat; only the latter needs the rooms document written.
+      const advanceRoom=()=>{
+        const reactionAt=r.botReaction?.at;
+        const advanced=advance(state,r,now);
+        if(advanced){stateChanged=true;if(r.botReaction?.at!==reactionAt)roomChanged=true;}
+        return advanced;
+      };
       if(op==='fillBots'){
         if(uid!==r.hostId)fail('permission-denied','المضيف فقط يضيف البوتات');if(r.status!=='waiting')fail('failed-precondition','بدأت المباراة بالفعل');
         const seats=[0,1,2,3].filter(i=>!r.players.some(p=>p.index===i));
-        if(JSON.stringify(seats)!==JSON.stringify(r.botSeats||[])){r.botSeats=seats;changed=true;}
+        if(JSON.stringify(seats)!==JSON.stringify(r.botSeats||[])){r.botSeats=seats;changed=true;roomChanged=true;}
       }else if(op==='start'){
         if(uid!==r.hostId)fail('permission-denied','المضيف فقط يبدأ المباراة');if(r.status!=='waiting')fail('failed-precondition','بدأت المباراة بالفعل');
         if([0,1,2,3].some(i=>!r.players.some(p=>p.index===i)&&!(r.botSeats||[]).includes(i)))fail('failed-precondition','انتظر اكتمال اللاعبين أو استكمل المقاعد ببوتات أولًا');
         shuffleSeats(r);
-        const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i)?.name||['سالم','عمر','خالد','علي'][i]);state=engine.start(names,r.target,r.difficulty);state.swap_preview={};gate(state,'reveal',paceOf(r).reveal,now);r.status='playing';changed=true;
+        const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i)?.name||['سالم','عمر','خالد','علي'][i]);state=engine.start(names,r.target,r.difficulty);state.swap_preview={};gate(state,'reveal',paceOf(r).reveal,now);r.status='playing';changed=true;roomChanged=true;stateChanged=true;
       }else if(op==='move'){
         if(!state||r.status!=='playing'||state.presentation||!Number.isInteger(d.expectedRevision)||d.expectedRevision!==state.revision||now>=state.turnDueAt)fail('failed-precondition','تغيّر الدور؛ انتظر تحديث الطاولة');
         const p=r.players.find(p=>p.uid===uid).index,before=[...state.exposed];if(!engine.act(state,p,d.action,d.value))fail('invalid-argument','هذه الحركة غير مسموحة في دورك');
-        if(d.action==='swap'){state.swap_preview={king:p,target:d.value,before};gate(state,'swap_result',paceOf(r).swapResult,now);}else nextDeadline(state,r,now);changed=true;
+        if(d.action==='swap'){state.swap_preview={king:p,target:d.value,before};gate(state,'swap_result',paceOf(r).swapResult,now);}else nextDeadline(state,r,now);changed=true;stateChanged=true;
       }else if(op==='readyRound'||op==='nextRound'){
         if(!state||r.status!=='playing'||state.winner>=0)fail('failed-precondition','انتهت المباراة');
         if(state.phase!=='round_end'||(op==='readyRound'&&d.round!==state.round))return reply(r,state,uid,now);
         state.readyUids??=[];
-        if(!state.readyUids.includes(uid)){state.readyUids.push(uid);state.revision++;changed=true;}
-        changed=advance(state,r,now)||changed;
-      }else changed=advance(state,r,now)||changed;
+        if(!state.readyUids.includes(uid)){state.readyUids.push(uid);state.revision++;changed=true;stateChanged=true;}
+        changed=advanceRoom()||changed;
+      }else changed=advanceRoom()||changed;
+      // The secret document only needs an expiry refresh long before it
+      // lapses; room-only saves must not let it expire under a live room.
+      const secretExpiryDue=!secret.expiresAt||secret.expiresAt.toMillis()-now<HOUR;
       if((changed||touchDue)&&pollDocs)return null;
-      if(changed)await saveRoom(tx,r,secret,state,now);
+      if(changed)await saveRoom(tx,r,secret,state,now,{
+        room:roomChanged||touchDue,
+        secret:stateChanged||secretChanged||secretExpiryDue});
       else if(touchDue){
-        stats.roomWrites+=2;
+        stats.roomWrites+=secretExpiryDue?2:1;
         r.updatedAt=stamp(now);r.expiresAt=stamp(now+6*HOUR);
         tx.update(ref(`rooms/${r._id}`),{updatedAt:r.updatedAt,expiresAt:r.expiresAt});
-        tx.update(ref(`roomSecrets/${r._id}`),{expiresAt:r.expiresAt});
+        if(secretExpiryDue)tx.update(ref(`roomSecrets/${r._id}`),{expiresAt:r.expiresAt});
       }
       return reply(r,state,uid,now);
     }

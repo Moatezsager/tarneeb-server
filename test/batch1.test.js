@@ -114,7 +114,7 @@ test('presence is memory-only, touch is partial and rare, pruning still works',a
   const back=await call('guest','poll',{roomId});
   assert.equal(back.room.players.find(p=>p.uid==='guest').status,'connected');
   // Touch: both keep polling for 2.5 minutes; the only writes in that span
-  // are the two partial touch writes, and the room revision does not move.
+  // is the partial touch write, and the room revision does not move.
   const beforeTouch=roomWrites(),revBeforeTouch=back.room.revision;
   let touched;
   for(let i=0;i<6;i++){
@@ -122,7 +122,9 @@ test('presence is memory-only, touch is partial and rare, pruning still works',a
     touched=await call('host','poll',{roomId});
     await call('guest','poll',{roomId});
   }
-  assert.equal(roomWrites(),beforeTouch+2,'exactly the two partial touch writes');
+  // Batch 5: the touch writes rooms only; the secret expiry is hours away
+  // and is refreshed only when it nears lapsing.
+  assert.equal(roomWrites(),beforeTouch+1,'exactly one partial touch write');
   assert.equal(touched.room.revision,revBeforeTouch);
   assert.equal(touched.room.players.length,2);
   // Waiting-seat pruning at 120s of silence still removes the guest.

@@ -1,0 +1,37 @@
+name: CI
+# Tests only: no production secrets, no deployment from CI. The emulator
+# project is the local demo project from firebase.test.json.
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Unit tests (integration skips without emulators)
+        run: npm test
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+      - name: Cache Firebase emulators
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/firebase/emulators
+          key: firebase-emulators-16.0.0
+      - name: Install Firebase CLI (pinned, emulator only)
+        run: npm install --global firebase-tools@16.0.0
+      - name: Full suite with Firestore/Auth emulators
+        run: firebase emulators:exec --config firebase.test.json --project demo-tarneeb-secure --only "firestore,auth" "npm test"
