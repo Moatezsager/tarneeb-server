@@ -437,9 +437,9 @@ test('gold rewards are awarded once at completed match and excluded from solo bo
       assert((await db.doc('activeRooms/goldGuest').get()).exists);
       assert.equal((await call('goldGuest','poll',{roomId})).view.seat,started.room.players.find(p=>p.uid==='goldGuest').index);
     }
-    assert.equal((await call(host,'store')).gold,host==='goldHost'?20:0);
+    assert.equal((await call(host,'store')).gold,host==='goldHost'?32:4,'match gold + batch12 mission gold (solo: play mission only)');
   }
-  assert.equal((await call('goldGuest','store')).gold,5);
+  assert.equal((await call('goldGuest','store')).gold,17);
 });
 
 test('leaving the last seat removes the room, its secret and invitations immediately',{skip:!enabled},async()=>{

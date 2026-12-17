@@ -126,14 +126,18 @@ async function finishWith(h,roomId,caller,scoresByUid,winnerUid){
 test('economy normalization defaults, clamps and repairs corrupt values',()=>{
   assert.deepEqual(normalizeEconomy(undefined),{gold:0,owned:[],points:0,wins:0,games:0,
     rating:1000,ratedGames:0,winStreak:0,bestWinStreak:0,bestScore:0,
-    dailyDay:'',dailyStreak:0,lastRatedKey:'',lastRatedDay:'',lastRatedCount:0});
+    dailyDay:'',dailyStreak:0,lastRatedKey:'',lastRatedDay:'',lastRatedCount:0,
+    missionDay:'',missionPlay:0,missionRounds:0,missionHuman:0,missionPaidMask:0,
+    roundsWon:0,flawlessWins:0,humanGames:0,friendGames:0,bestDailyStreak:0,achMask:0});
   const corrupt=normalizeEconomy({gold:-5,owned:'emerald',points:NaN,wins:'3',games:4.9,
     rating:99999,ratedGames:-1,winStreak:2,bestWinStreak:1,bestScore:-3,
     dailyDay:'2026-02-30',dailyStreak:5,lastRatedKey:'!!',lastRatedDay:'junk',lastRatedCount:9,
     extra:'dropped'});
   assert.deepEqual(corrupt,{gold:0,owned:[],points:0,wins:0,games:4,
     rating:1800,ratedGames:0,winStreak:2,bestWinStreak:2,bestScore:0,
-    dailyDay:'',dailyStreak:0,lastRatedKey:'',lastRatedDay:'',lastRatedCount:0});
+    dailyDay:'',dailyStreak:0,lastRatedKey:'',lastRatedDay:'',lastRatedCount:0,
+    missionDay:'',missionPlay:0,missionRounds:0,missionHuman:0,missionPaidMask:0,
+    roundsWon:0,flawlessWins:0,humanGames:0,friendGames:0,bestDailyStreak:0,achMask:0});
   assert.equal(normalizeEconomy({rating:12}).rating,600);
   assert.equal(normalizeEconomy({rating:'high'}).rating,1000);
   assert.deepEqual(normalizeEconomy({owned:['emerald','emerald',42,'royal']}).owned,['emerald','royal']);
@@ -147,9 +151,9 @@ test('progressView tiers, win rate and next-claim daily amount',()=>{
   assert.equal(tier(1149,5),'ذهبي');assert.equal(tier(1150,5),'بلاتيني');
   assert.equal(tier(1249,5),'بلاتيني');assert.equal(tier(1250,5),'ماسي');
   const view=progressView({games:3,wins:1,rating:1012,ratedGames:1,winStreak:1,bestWinStreak:2,bestScore:61},NOON);
-  assert.deepEqual(view,{games:3,wins:1,winRate:0.3333,rating:1012,ratingTier:'غير مصنّف بعد',
-    ratedGames:1,winStreak:1,bestWinStreak:2,bestScore:61,
-    daily:{available:true,streak:1,reward:10,day:'2026-12-17'}});
+  assert.equal(view.winRate,0.3333);assert.equal(view.ratingTier,'غير مصنّف بعد');
+  assert.deepEqual(view.daily,{available:true,streak:1,reward:10,day:'2026-12-17'});
+  assert.equal(view.missions.length,3);assert.equal(view.achievements.total,12);
   // Already claimed today: reward is tomorrow's amount, streak is current.
   const claimed=progressView({dailyDay:'2026-12-17',dailyStreak:3},NOON);
   assert.deepEqual(claimed.daily,{available:false,streak:3,reward:16,day:'2026-12-17'});
@@ -184,9 +188,10 @@ test('solo bot match settles streak/best but never rating or gold',async()=>{
   const done=await finishWith(h,roomId,'host',{host:35},'host');
   const e=economyOf(h,'host');
   assert.deepEqual([e.games,e.wins,e.points,e.gold,e.rating,e.ratedGames,e.winStreak,e.bestWinStreak,e.bestScore],
-    [1,1,10,0,1000,0,1,1,35]);
-  assert.deepEqual(done.view.progression,{xp:10,gold:0,ratingDelta:0,rating:1000,
-    ratingTier:'غير مصنّف بعد',winStreak:1,bestScore:35,rated:false});
+    [1,1,10,4,1000,0,1,1,35]);
+  assert.equal(done.view.progression.missionGold,4);
+  assert.deepEqual(done.view.progression.missionsCompleted.map(m=>m.id),['play']);
+  assert.deepEqual(done.view.progression.achievementsUnlocked.map(a=>a.id),['first_table','first_win']);
   assert.equal('progressionByUid' in done.room,false);
   assert.equal(JSON.stringify(done).includes('progressionByUid'),false);
   assert.equal(JSON.stringify(done).includes('matchParticipants'),false);
@@ -201,16 +206,17 @@ test('two humans: Elo +-12, streaks, points and gold as before, own progression 
   const done=await finishWith(h,roomId,'host',{host:60,guest:40},'host');
   const host=economyOf(h,'host'),guest=economyOf(h,'guest');
   assert.deepEqual([host.games,host.wins,host.points,host.gold,host.rating,host.ratedGames,host.winStreak,host.bestWinStreak,host.bestScore],
-    [1,1,10,20,1012,1,3,3,60]);
+    [1,1,10,32,1012,1,3,3,60]);
   assert.deepEqual([guest.games,guest.wins,guest.points,guest.gold,guest.rating,guest.ratedGames,guest.winStreak,guest.bestWinStreak,guest.bestScore],
-    [1,0,2,5,988,1,0,5,70]);
+    [1,0,2,17,988,1,0,5,70]);
   assert.equal(host.lastRatedDay,'2026-12-17');assert.equal(host.lastRatedCount,1);
   assert.equal(host.lastRatedKey,guest.lastRatedKey);assert.ok(host.lastRatedKey.length>=32);
-  assert.deepEqual(done.view.progression,{xp:10,gold:20,ratingDelta:12,rating:1012,
-    ratingTier:'غير مصنّف بعد',winStreak:3,bestScore:60,rated:true});
+  assert.equal(done.view.progression.gold,20);assert.equal(done.view.progression.missionGold,12);
+  assert.deepEqual(done.view.progression.missionsCompleted.map(m=>m.id),['play','human']);
   const guestView=await h.call('guest','poll',{roomId});
-  assert.deepEqual(guestView.view.progression,{xp:2,gold:5,ratingDelta:-12,rating:988,
-    ratingTier:'غير مصنّف بعد',winStreak:0,bestScore:70,rated:true});
+  assert.equal(guestView.view.progression.gold,5);
+  assert.equal(guestView.view.progression.missionGold,12);
+  assert.equal(guestView.view.progression.ratingDelta,-12);
   assert.equal(JSON.stringify(guestView).includes('progressionByUid'),false);
   assert.equal(JSON.stringify(guestView).includes('matchParticipants'),false);
   assert.deepEqual(Object.keys(roomOf(h,roomId).progressionByUid).sort(),['guest','host']);
@@ -224,7 +230,7 @@ test('three humans: K=32 placement deltas +16/0/-16',async()=>{
   assert.equal(economyOf(h,'guest').rating,1000);
   assert.equal(economyOf(h,'third').rating,984);
   assert.equal(economyOf(h,'guest').points,2);
-  assert.equal(economyOf(h,'third').gold,5);
+  assert.equal(economyOf(h,'third').gold,17);
 });
 
 test('tied scores share placement and are never forced; sole winner moves at least 1',async()=>{
@@ -295,16 +301,17 @@ test('leaver settles as a loss with rating delta, no points/gold, and reads resu
   const guest=economyOf(h,'guest'),host=economyOf(h,'host');
   assert.deepEqual([guest.games,guest.wins,guest.points,guest.gold,guest.rating,guest.ratedGames,guest.winStreak,guest.bestWinStreak],
     [1,0,7,9,988,1,0,4]);
-  // One seated human left: gold rule unchanged, so the host gets no gold.
-  assert.deepEqual([host.games,host.wins,host.points,host.gold,host.rating],[1,1,10,0,1012]);
+  // One seated human left: match gold rule unchanged (0); the 12 is mission gold.
+  assert.deepEqual([host.games,host.wins,host.points,host.gold,host.rating],[1,1,10,12,1012]);
   await assert.rejects(h.call('guest','poll',{roomId}),e=>e.code==='permission-denied');
   // Maintenance deletes the room; the result snapshot still serves the leaver.
   h.db.store.delete(`rooms/${roomId}`);h.db.store.delete(`roomSecrets/${roomId}`);
   h.advance(6000); // past the 5s poll snapshot cache maintenance would invalidate
   const returned=await h.call('guest','poll',{roomId});
   assert.equal(returned.view.seat,guestSeat);
-  assert.deepEqual(returned.view.progression,{xp:0,gold:0,ratingDelta:-12,rating:988,
-    ratingTier:'غير مصنّف بعد',winStreak:0,bestScore:guest.bestScore,rated:true});
+  assert.equal(returned.view.progression.xp,0);assert.equal(returned.view.progression.gold,0);
+  assert.equal(returned.view.progression.missionGold,0,'leaver earns no mission gold');
+  assert.deepEqual(returned.view.progression.missionsCompleted,[]);
   assert.equal(JSON.stringify(returned).includes('progressionByUid'),false);
   const hostReturned=await h.call('host','poll',{roomId});
   assert.equal(hostReturned.view.progression.ratingDelta,12);

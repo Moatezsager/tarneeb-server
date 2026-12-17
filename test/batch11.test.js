@@ -152,7 +152,7 @@ test('quota failure during settlement keeps match in memory and pays once after'
   h.db.failTx=null;
   const healed=await h.call('host','poll',{roomId});
   assert.equal(healed.room.status,'finished','settlement retries after quota returns');
-  assert.equal(h.db.store.get('users/host').economy.gold,20,'gold paid exactly once');
+  assert.equal(h.db.store.get('users/host').economy.gold,32,'gold paid exactly once (20 match + 12 missions)');
 });
 
 test('maintenance defers sweeps at conserve but still runs deletions query',async()=>{

@@ -34,6 +34,21 @@ function normalizeEconomy(raw){
     lastRatedKey,
     lastRatedDay,
     lastRatedCount:lastRatedKey&&lastRatedDay?intIn(e.lastRatedCount,0,0,10000):0,
+    // Batch 12 missions/achievements, compact counters in the same economy
+    // document: no new collections and no extra writes (settlement reuses
+    // the one economy write it already made).
+    missionDay:dayString(e.missionDay),
+    missionPlay:dayString(e.missionDay)?intIn(e.missionPlay,0,0,1000):0,
+    missionRounds:dayString(e.missionDay)?intIn(e.missionRounds,0,0,1000):0,
+    missionHuman:dayString(e.missionDay)?intIn(e.missionHuman,0,0,1000):0,
+    missionPaidMask:dayString(e.missionDay)?intIn(e.missionPaidMask,0,0,7):0,
+    roundsWon:intIn(e.roundsWon,0,0,1000000),
+    flawlessWins:intIn(e.flawlessWins,0,0,100000),
+    humanGames:intIn(e.humanGames,0,0,1000000),
+    friendGames:intIn(e.friendGames,0,0,1000000),
+    bestDailyStreak:Math.max(dayString(e.dailyDay)?intIn(e.dailyStreak,0,0,10000):0,
+      intIn(e.bestDailyStreak,0,0,10000)),
+    achMask:intIn(e.achMask,0,0,4095),
   };
 }
 
@@ -58,6 +73,80 @@ function ratingTier(economy){
   return 'ماسي';
 }
 
+
+// Batch 12: three daily missions (Libya day, auto-paid once at match
+// settlement, seated players only so join-and-leave farms nothing) and
+// permanent achievements derived from counters already in the economy
+// document, so veterans are backfilled from their existing stats.
+const MISSIONS=[
+  {id:'play',field:'missionPlay',title:'طاولة اليوم',desc:'العب مباراة كاملة حتى النهاية',target:1,reward:4},
+  {id:'rounds',field:'missionRounds',title:'جولتين في الجيب',desc:'كن صاحب أعلى نتيجة في جولتين',target:2,reward:6},
+  {id:'human',field:'missionHuman',title:'رفقة الطاولة',desc:'العب مباراة مع لاعب بشري آخر',target:1,reward:8},
+];
+const ACHIEVEMENTS=[
+  {id:'first_table',title:'أول طاولة',desc:'العب أول مباراة كاملة',metric:e=>e.games,target:1},
+  {id:'first_win',title:'أول فوز',desc:'اربح أول مباراة',metric:e=>e.wins,target:1},
+  {id:'ten_wins',title:'عشرة انتصارات',desc:'اربح 10 مباريات',metric:e=>e.wins,target:10},
+  {id:'fifty_games',title:'خمسون طاولة',desc:'العب 50 مباراة كاملة',metric:e=>e.games,target:50},
+  {id:'streak5',title:'سلسلة الخمسة',desc:'اربح 5 مباريات متتالية',metric:e=>e.bestWinStreak,target:5},
+  {id:'flawless',title:'فوز نظيف',desc:'اربح مباراة وكن الأعلى في كل جولاتها',metric:e=>e.flawlessWins,target:1},
+  {id:'round_hunter',title:'صيّاد الجولات',desc:'كن الأعلى في 50 جولة',metric:e=>e.roundsWon,target:50},
+  {id:'human10',title:'رفيق الطاولات',desc:'العب 10 مباريات مع بشر',metric:e=>e.humanGames,target:10},
+  {id:'friend1',title:'مع الرفقة',desc:'العب مباراة مع صديق',metric:e=>e.friendGames,target:1},
+  {id:'sharp61',title:'نتيجة الحسم',desc:'حقق نتيجة 61 أو أكثر',metric:e=>e.bestScore,target:61},
+  {id:'gold_tier',title:'الذهبي الحقيقي',desc:'صل بتصنيفك إلى 1150 في مباريات بشرية',metric:e=>e.ratedGames>=5?e.rating:0,target:1150},
+  {id:'daily7',title:'حضور أسبوع',desc:'استلم مكافأة اليوم 7 أيام متتالية',metric:e=>e.bestDailyStreak,target:7},
+];
+function achievementMask(economy){
+  const e=normalizeEconomy(economy);let mask=e.achMask;
+  ACHIEVEMENTS.forEach((a,i)=>{if(a.metric(e)>=a.target)mask|=1<<i;});
+  return mask;
+}
+function missionsView(economy,now=Date.now()){
+  const e=normalizeEconomy(economy),day=libyaDay(now),fresh=e.missionDay===day;
+  return MISSIONS.map((m,i)=>{
+    const progress=fresh?Math.min(e[m.field],m.target):0;
+    return {id:m.id,title:m.title,desc:m.desc,progress,target:m.target,reward:m.reward,
+      done:progress>=m.target,paid:fresh&&Boolean(e.missionPaidMask&(1<<i))};
+  });
+}
+function achievementsView(economy){
+  const e=normalizeEconomy(economy),mask=achievementMask(e);
+  const items=ACHIEVEMENTS.map((a,i)=>({id:a.id,title:a.title,desc:a.desc,
+    progress:Math.min(a.metric(e),a.target),target:a.target,done:Boolean(mask&(1<<i))}));
+  return {unlocked:items.filter(x=>x.done).length,total:items.length,items};
+}
+// Applies one settled match to missions/achievements. Caller has already
+// updated games/wins/streak/bestScore/rating and captured beforeMask from
+// the pre-match economy, so backfilled veterans are not re-announced.
+// ctx: {seated,won,roundsWon,flawless,human,friend,day}. Leavers earn no
+// mission or counter credit. Returns what the victory screen announces.
+function applyMatchProgress(e,ctx,beforeMask){
+  const completed=[];let missionGold=0;
+  if(ctx.seated){
+    if(e.missionDay!==ctx.day){
+      e.missionDay=ctx.day;e.missionPlay=0;e.missionRounds=0;e.missionHuman=0;e.missionPaidMask=0;
+    }
+    e.missionPlay+=1;
+    e.missionRounds+=Math.max(0,Math.trunc(ctx.roundsWon)||0);
+    if(ctx.human)e.missionHuman+=1;
+    MISSIONS.forEach((m,i)=>{
+      if(e[m.field]>=m.target&&!(e.missionPaidMask&(1<<i))){
+        e.missionPaidMask|=1<<i;e.gold+=m.reward;missionGold+=m.reward;
+        completed.push({id:m.id,title:m.title,reward:m.reward});
+      }
+    });
+    e.roundsWon+=Math.max(0,Math.trunc(ctx.roundsWon)||0);
+    if(ctx.won&&ctx.flawless)e.flawlessWins+=1;
+    if(ctx.human)e.humanGames+=1;
+    if(ctx.friend)e.friendGames+=1;
+  }
+  e.achMask=achievementMask(e);
+  const unlocked=ACHIEVEMENTS.filter((a,i)=>(e.achMask&(1<<i))&&!(beforeMask&(1<<i)))
+    .map(a=>({id:a.id,title:a.title}));
+  return {missionGold,completed,unlocked};
+}
+
 // Public progression view. Accepts a raw economy object or an account
 // wrapper ({value}) and normalizes either way. daily.reward is always the
 // amount of the next claim (today's if available, tomorrow's if already
@@ -73,6 +162,8 @@ function progressView(account,now=Date.now()){
     rating:e.rating,ratingTier:ratingTier(e),ratedGames:e.ratedGames,
     winStreak:e.winStreak,bestWinStreak:e.bestWinStreak,bestScore:e.bestScore,
     daily:{available:!claimed,streak:claimed?e.dailyStreak:nextStreak,reward:dailyReward(nextStreak),day},
+    missions:missionsView(e,now),
+    achievements:achievementsView(e),
   };
 }
 
@@ -117,4 +208,5 @@ async function hasFriend(tx, db, uid, user, other) {
 }
 
 module.exports = {economy, saveEconomy, contacts, saveContacts, hasFriend, MAX_CONTACTS,
-  normalizeEconomy, progressView, ratingTier, libyaDay, previousDay, dailyReward};
+  normalizeEconomy, progressView, ratingTier, libyaDay, previousDay, dailyReward,
+  MISSIONS, ACHIEVEMENTS, achievementMask, missionsView, achievementsView, applyMatchProgress};

@@ -7,7 +7,7 @@ const {AppError:HttpsError} = require('./errors');
 const engine = require('./engine');
 const {completeProfile,validateProfileEdit}=require('./profile');
 const {removeMember,removeRoom}=require('./room-lifecycle');
-const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS,progressView,ratingTier,libyaDay,previousDay,dailyReward}=require('./account-data');
+const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS,progressView,ratingTier,libyaDay,previousDay,dailyReward,achievementMask,applyMatchProgress}=require('./account-data');
 const {queueDeletion}=require('./account-deletion');
 const {maskProfanity,containsProfanity}=require('./profanity');
 const {createQuota,wrapDb}=require('./quota');
@@ -434,9 +434,23 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
         const above=scores.filter(other=>other>score).length,tied=scores.filter(other=>other===score).length;
         return above+(tied+1)/2;
       });
+      // Batch 12: round wins from the recorded round history (highest
+      // score change of the round; ties share the round). Flawless needs
+      // the full history, so a truncated/instant finish never claims it.
+      const history=Array.isArray(state.history)?state.history:[];
+      const roundWins=[0,0,0,0];
+      for(const round of history){
+        const changes=[0,1,2,3].map(seat=>round.results?.find(x=>x.player===seat)?.change);
+        if(changes.some(x=>!Number.isFinite(x)))continue;
+        const top=Math.max(...changes);
+        changes.forEach((change,seat)=>{if(change===top)roundWins[seat]++;});
+      }
+      const flawlessSeat=history.length>0&&history.length===state.round&&
+        roundWins[state.winner]===history.length?state.winner:-1;
       const progressionByUid={};
       for(let i=0;i<eligible.length;i++){
         const {p,doc,account}=eligible[i],e=account.value,current=seated.get(p.uid);
+        const beforeMask=achievementMask(e);
         // Leaving mid-match counts as a loss for wins/streak even if the
         // abandoned seat goes on to win; rating still follows the final
         // placement. Seated players keep the exact old points/gold rules.
@@ -468,8 +482,14 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
           ratingDelta=e.rating-before;
           e.ratedGames+=1;e.lastRatedKey=groupKey;e.lastRatedDay=day;e.lastRatedCount=repeats+1;
         }
+        const contacts=Array.isArray(doc.data().contacts)?doc.data().contacts:[];
+        const friend=eligible.some((x,j)=>j!==i&&contacts.some(c=>c?.uid===x.p.uid));
+        const batch12=applyMatchProgress(e,{seated:!!current,won,roundsWon:roundWins[p.index],
+          flawless:p.index===flawlessSeat,human:eligible.length>=2,friend,day},beforeMask);
         progressionByUid[p.uid]={xp,gold,ratingDelta,rating:e.rating,ratingTier:ratingTier(e),
-          winStreak:e.winStreak,bestScore:e.bestScore,rated};
+          winStreak:e.winStreak,bestScore:e.bestScore,rated,
+          missionGold:batch12.missionGold,missionsCompleted:batch12.completed,
+          achievementsUnlocked:batch12.unlocked};
         saveEconomy(tx,doc.ref,account);
       }
       r.progressionByUid=progressionByUid;
@@ -570,7 +590,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
         }
       }
       const {points,games,wins}=account.value,seen=presenceView(p,now);
-      const progress=progressView(account.value,now);delete progress.daily;
+      const progress=progressView(account.value,now);delete progress.daily;delete progress.missions;
       // Exact last-seen and the search handle are friend/self data; others
       // only learn online vs offline from status.
       const full=relationship==='self'||relationship==='friends';
@@ -587,6 +607,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       if(e.dailyDay>=day&&e.dailyDay!=='')
         return {claimed:false,alreadyClaimed:true,gold:e.gold,progress:progressView(e,now)};
       e.dailyStreak=e.dailyDay===previousDay(day)?e.dailyStreak+1:1;
+      e.bestDailyStreak=Math.max(e.bestDailyStreak||0,e.dailyStreak);
       e.dailyDay=day;
       const reward=dailyReward(e.dailyStreak);
       e.gold+=reward;

@@ -176,8 +176,8 @@ test('rematch: votes start a new match in the same room, rewards paid once',asyn
   assert.equal(done.room.rematchOpen,true);
   assert.equal(done.room.rematchUntil,h.now()+120000);
   assert.deepEqual(done.view.hand,[]);
-  assert.equal((await h.call('host','store')).gold,20);
-  assert.equal((await h.call('guest','store')).gold,5);
+  assert.equal((await h.call('host','store')).gold,32);
+  assert.equal((await h.call('guest','store')).gold,17);
   const voted=await h.call('guest','rematchVote',{roomId,accept:true});
   assert.equal(voted.room.status,'finished');
   assert.deepEqual(voted.room.rematchVotes,['guest']);
@@ -188,8 +188,8 @@ test('rematch: votes start a new match in the same room, rewards paid once',asyn
   assert.equal(started.room.botSeats.length,2);
   assert.equal(started.view.winner,-1);
   assert(!('rematchVotes' in started.room));
-  assert.equal((await h.call('host','store')).gold,20,'no double reward for the finished match');
-  assert.equal((await h.call('guest','store')).gold,5);
+  assert.equal((await h.call('host','store')).gold,32,'no double reward for the finished match');
+  assert.equal((await h.call('guest','store')).gold,17);
   await reject(h.call('host','rematchVote',{roomId,accept:true}),'failed-precondition');
 });
 

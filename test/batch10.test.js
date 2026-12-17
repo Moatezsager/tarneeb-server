@@ -181,8 +181,8 @@ test('winner settlement pays exactly once under concurrent polls',async()=>{
   h.api.invalidateRoom(roomId);
   const [a,b]=await Promise.all([h.call('host','poll',{roomId}),h.call('guest','poll',{roomId})]);
   assert.equal(a.room.status,'finished');assert.equal(b.room.status,'finished');
-  assert.equal(h.db.store.get('users/host').economy.gold,20,'host gold paid once');
-  assert.equal(h.db.store.get('users/guest').economy.gold,5,'guest gold paid once');
+  assert.equal(h.db.store.get('users/host').economy.gold,32,'host gold paid once (20 match + 12 missions)');
+  assert.equal(h.db.store.get('users/guest').economy.gold,17,'guest gold paid once (5 match + 12 missions)');
   assert.equal(h.db.store.get('users/host').economy.games,1);
   assert.ok(h.db.store.has(`roomResults/${roomId}`),'result snapshot stored');
 });
