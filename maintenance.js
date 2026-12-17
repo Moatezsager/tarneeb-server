@@ -21,7 +21,7 @@ const rawAuditDays = Number(process.env.AUDIT_RETENTION_DAYS);
 const AUDIT_RETENTION_DAYS = Number.isFinite(rawAuditDays) && rawAuditDays >= 0 ? rawAuditDays : 180;
 const AUDIT_RETENTION_MS = AUDIT_RETENTION_DAYS*86400000;
 
-function createMaintenance(db, auth, invalidateRoom, activityAt) {
+function createMaintenance(db, auth, invalidateRoom, activityAt, invalidateTokens) {
   const state = {running:false, lastRun:0, removed:0, accounts:0, audit:0, errors:0, skippedIdleCycles:0,
     intervalSeconds:INTERVAL_MS/1000, expirySeconds:EXPIRY_INTERVAL_MS/1000, auditRetentionDays:AUDIT_RETENTION_DAYS};
   let nextExpirySweep = 0, nextAuditSweep = 0, rerun = false, forceNext = false;
@@ -66,7 +66,7 @@ function createMaintenance(db, auth, invalidateRoom, activityAt) {
       const jobs = await db.collection('accountDeletions').where('nextAttemptAt','<=',now).limit(4).get();
       pendingWork = jobs.docs.length>0;
       for (const job of jobs.docs) {
-        try { if (await processDeletion(db,auth,job.ref,invalidateRoom)) state.accounts++; }
+        try { if (await processDeletion(db,auth,job.ref,invalidateRoom)){state.accounts++;invalidateTokens?.(job.id);} }
         catch (error) {
           failure(error);
           try {

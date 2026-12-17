@@ -40,7 +40,7 @@ test('atomic profiles, social graph, invitations, room seats, server turns, retr
   assert.deepEqual(notifications.wait('host','',signal).events.map(event=>event.kind),['friends']);
   const createId=rid(),params={mode:'FFA',target:31,difficulty:1,isPublic:false,password:'fixture-password'};
   await reject(call('host','createRoom',{...params,mode:'Teams'}),'invalid-argument');
-  await reject(api('host',{op:'activeRoom',payload:{},protocolVersion:2}),'failed-precondition');
+  await reject(api('host',{op:'activeRoom',payload:{},protocolVersion:2}),'upgrade-required');
   const created=await call('host','createRoom',params,createId),roomId=created.room._id,code=created.room.code;
   assert.deepEqual(await call('host','createRoom',params,createId),created);assert.equal((await db.collection('rooms').get()).size,1);
   await reject(call('host','createRoom',{...params,target:61},createId),'invalid-argument');

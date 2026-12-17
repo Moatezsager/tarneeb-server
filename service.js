@@ -11,6 +11,7 @@ const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS}=require
 const {queueDeletion}=require('./account-deletion');
 const {maskProfanity,containsProfanity}=require('./profanity');
 const VERSION=3, HOUR=3600000, REMATCH_MS=120000, QUICK_START_MS=12000;
+const UPGRADE_MESSAGE='إصدار اللعبة قديم؛ حدّث اللعبة أو أعد تحميل الصفحة';
 // The hub sends a presence heartbeat every 3 minutes; the previous 150s window
 // showed a seated player as offline for 30s between beats. Keep a margin.
 const ONLINE_MS=200000;
@@ -66,6 +67,34 @@ function publicRoom(r){const {secret,gameState,chatCooldown,chat,botReaction,mem
 const PACE={normal:{human:25,bot:1.6,swapBot:3,collect:2200,reveal:4500,swapResult:3200,roundEnd:15000},
   fast:{human:15,bot:0.9,swapBot:1.8,collect:1400,reveal:3000,swapResult:2200,roundEnd:10000}};
 const paceOf=r=>r?.pace==='fast'?PACE.fast:PACE.normal;
+// Idle autopilot (batch 8): a connected human who lets two full turn budgets
+// expire in a row keeps the seat, but later turns get a short visible budget
+// before the bot plays. Any successful human action (move, ready, chat)
+// resets the streak at once; polling never does. The streak rides inside the
+// persisted state, so it survives restarts with no extra writes. New rounds
+// and new matches reset it.
+const AUTOPILOT_SECONDS=6, AUTOPILOT_AFTER=2;
+function idleStreak(state){
+  if(!Array.isArray(state.idleStreak)||state.idleStreak.length!==4)state.idleStreak=[0,0,0,0];
+  return state.idleStreak;
+}
+const autopilotSeats=state=>idleStreak(state).map(n=>n>=AUTOPILOT_AFTER);
+// Returns true when the streak actually changed, so callers persist the state
+// in the same write they already make. A seat restored mid-turn gets the
+// full human budget from now instead of the leftover autopilot seconds.
+function wakeSeat(state,room,uid,now){
+  if(!state||state.winner>=0)return false;
+  const seat=room.players.find(p=>p.uid===uid);
+  if(!seat||!idleStreak(state)[seat.index])return false;
+  const wasAutopilot=state.idleStreak[seat.index]>=AUTOPILOT_AFTER;
+  state.idleStreak[seat.index]=0;
+  if(wasAutopilot&&state.current===seat.index&&!state.presentation&&
+      ['swapping','bidding','playing'].includes(state.phase)){
+    state.turn_seconds=paceOf(room).human;
+    state.turnDueAt=now+state.turn_seconds*1000;
+  }
+  return true;
+}
 const scryptAsync=promisify(scrypt);
 async function passwordHash(password,salt){return (await scryptAsync(password,salt,32)).toString('hex');}
 function gate(state,kind,ms,now){state.presentation=kind;state.presentationUntil=now+ms;state.turnDueAt=now+ms;}
@@ -84,7 +113,8 @@ function readySeats(state,room){
 function nextDeadline(state,room,now){
   const pace=paceOf(room);
   const human=room.players.some(p=>p.index===state.current&&p.status==='connected');
-  state.turn_seconds=human?pace.human:state.phase==='swapping'?pace.swapBot:pace.bot;
+  const autopilot=human&&idleStreak(state)[state.current]>=AUTOPILOT_AFTER;
+  state.turn_seconds=autopilot?AUTOPILOT_SECONDS:human?pace.human:state.phase==='swapping'?pace.swapBot:pace.bot;
   state.turnDueAt=now+(state.phase==='collecting'?pace.collect:state.phase==='round_end'?pace.roundEnd:state.turn_seconds*1000);
 }
 // Rematch: a finished room stays for REMATCH_MS while remaining humans vote.
@@ -127,6 +157,7 @@ function advance(state,room,now){
       if(now<state.turnDueAt&&!ready)return changed;
       const base=ready&&now<state.turnDueAt?now:state.turnDueAt;
       delete state.readyUids;
+      state.idleStreak=[0,0,0,0];
       engine.nextRound(state);state.swap_preview={};gate(state,'reveal',paceOf(room).reveal,base);return true;
     }
     if(now<state.turnDueAt)return changed;
@@ -139,6 +170,11 @@ function advance(state,room,now){
       continue;
     }
     const a=engine.ai(state,state.current),before=[...state.exposed],p=state.current;
+    // Only a full human budget expiring counts toward autopilot: a bot-paced
+    // deadline (seat was disconnected when it was set) and the short
+    // autopilot budget itself never do. Catch-up steps use their virtual due
+    // times, so each genuinely missed turn counts exactly once.
+    if(room.players.some(pl=>pl.index===p)&&state.turn_seconds>=paceOf(room).human)idleStreak(state)[p]++;
     engine.act(state,p,a.action,a.value);
     if(a.action==='swap'){state.swap_preview={king:p,target:a.value,before};gate(state,'swap_result',paceOf(room).swapResult,due);return true;}
     nextDeadline(state,room,due);changed=true;
@@ -147,10 +183,10 @@ function advance(state,room,now){
 }
 function reply(room,state,uid,now){
   const p=room.players.find(p=>p.uid===uid);if(!p)fail('permission-denied','لست عضوًا في الغرفة');
-  let view={};
-  if(state){view=engine.view(state,p.index);view.presentation_remaining=Math.max(0,(state.presentationUntil-now)/1000);view.turn_remaining=Math.max(0,(state.turnDueAt-now)/1000);view.humans=Array.from({length:4},(_,i)=>room.players.some(p=>p.index===i&&p.status==='connected'));if(state.presentation){view.legal=[];view.available_bids=[];}
+  let view={autopilot:[false,false,false,false]};
+  if(state){view=engine.view(state,p.index);view.presentation_remaining=Math.max(0,(state.presentationUntil-now)/1000);view.turn_remaining=Math.max(0,(state.turnDueAt-now)/1000);view.humans=Array.from({length:4},(_,i)=>room.players.some(p=>p.index===i&&p.status==='connected'));view.autopilot=autopilotSeats(state);if(state.presentation){view.legal=[];view.available_bids=[];}
     // The client renders last_trick, trap, results and hand_counts only; sending full history on every poll wastes bandwidth.
-    delete view.history;delete view.played;delete view.round_start_scores;
+    delete view.history;delete view.played;delete view.round_start_scores;delete view.idleStreak;
     if(room.status==='finished'){view.hand=[];view.legal=[];view.available_bids=[];}}
   if(state?.phase==='round_end'&&state.winner<0){view.ready_seats=readySeats(state,room);delete view.readyUids;}
   const out={room:{...publicRoom(room),chat:(room.chat||[]).filter(message=>!message.bot||now-message.at<=10000)},view,serverTime:now};
@@ -695,8 +731,11 @@ function createService(db, clock=Date.now, notifications, options={}){
       r.chatCooldown=Object.fromEntries(r.memberUids.map(member=>[member,member===uid?[...times,now]:recent(cooldown[member])]));
       r.chat=[...(r.chat||[]),{id:randomBytes(12).toString('hex'),uid,name:sender.name,text,at:now,round:state?.round||0,phase:state?.phase||'waiting'}].slice(-12);
       r.revision++;r.updatedAt=stamp(now);
-      // Chat shares the existing poll response and never rewrites cards or turn deadlines.
+      // Chat shares the existing poll response and never rewrites cards. It
+      // is a human action, so it wakes an idle seat; the state write happens
+      // only when a streak actually reset, never on ordinary chat.
       tx.update(ref(`rooms/${r._id}`),{chat:r.chat,chatCooldown:r.chatCooldown,revision:r.revision,updatedAt:r.updatedAt});
+      if(wakeSeat(state,r,uid,now))tx.update(ref(`roomSecrets/${r._id}`),{state:JSON.stringify(state)});
       return reply(r,state,uid,now);
     }
     if(['poll','fillBots','start','move','nextRound','readyRound','leave','rematchVote','kick'].includes(op)){
@@ -845,12 +884,14 @@ function createService(db, clock=Date.now, notifications, options={}){
       }else if(op==='move'){
         if(!state||r.status!=='playing'||state.presentation||!Number.isInteger(d.expectedRevision)||d.expectedRevision!==state.revision||now>=state.turnDueAt)fail('failed-precondition','تغيّر الدور؛ انتظر تحديث الطاولة');
         const p=r.players.find(p=>p.uid===uid).index,before=[...state.exposed];if(!engine.act(state,p,d.action,d.value))fail('invalid-argument','هذه الحركة غير مسموحة في دورك');
+        wakeSeat(state,r,uid,now);
         if(d.action==='swap'){state.swap_preview={king:p,target:d.value,before};gate(state,'swap_result',paceOf(r).swapResult,now);}else nextDeadline(state,r,now);changed=true;stateChanged=true;
       }else if(op==='readyRound'||op==='nextRound'){
         if(!state||r.status!=='playing'||state.winner>=0)fail('failed-precondition','انتهت المباراة');
         if(state.phase!=='round_end'||(op==='readyRound'&&d.round!==state.round))return reply(r,state,uid,now);
         state.readyUids??=[];
         if(!state.readyUids.includes(uid)){state.readyUids.push(uid);state.revision++;changed=true;stateChanged=true;}
+        if(wakeSeat(state,r,uid,now)){changed=true;stateChanged=true;}
         changed=advanceRoom()||changed;
       }else changed=advanceRoom()||changed;
       // The secret document only needs an expiry refresh long before it
@@ -881,7 +922,7 @@ function createService(db, clock=Date.now, notifications, options={}){
   // operations keep their receipts.
   const receiptlessOps=new Set(['move','fillBots','readyRound','nextRound','leave','joinRoom','cancelFriend','removeFriend','quickMatch']);
   async function execute(uid,input){
-    if(!id(uid))fail('unauthenticated','سجل دخولك أولًا');keys(input,['op','payload','requestId','protocolVersion']);if(input.protocolVersion!==VERSION)fail('failed-precondition','حدّث اللعبة إلى الإصدار الجديد');
+    if(!id(uid))fail('unauthenticated','سجل دخولك أولًا');keys(input,['op','payload','requestId','protocolVersion']);if(input.protocolVersion!==VERSION)fail('upgrade-required',UPGRADE_MESSAGE);
     const op=str(input.op,1,32),d=input.payload??{},mutation=!readOps.has(op);if(mutation&&(!id(input.requestId)||input.requestId.length<16))fail('invalid-argument','معرّف عملية مطلوب');
     if(mutation)stats.mutations++;
     // Limit attempts, including failed passwords, separately from the operation transaction.
@@ -902,6 +943,9 @@ function createService(db, clock=Date.now, notifications, options={}){
       if(d.confirm!=='DELETE')fail('invalid-argument','أكّد حذف الحساب أولًا');
       if(options.adminUids?.has(uid))fail('permission-denied','لا يمكن حذف حساب إداري من اللعبة');
       const job=await queueDeletion(db,uid,uid);
+      // Drop any cached token claims at once; the deleting profile already
+      // blocks operations, and maintenance deletes the Auth user next.
+      options.invalidateTokens?.(uid);
       return {status:'deleting',state:job.state};
     }
     if(op==='leaderboard'){
@@ -977,4 +1021,4 @@ async function removeExpired(db,ref,cutoff){
     return true;
   });
 }
-module.exports={createService,VERSION,ONLINE_MS,presenceView,advance,reply,removeExpired,publicRoom,PACE,paceOf};
+module.exports={createService,VERSION,UPGRADE_MESSAGE,AUTOPILOT_SECONDS,ONLINE_MS,presenceView,advance,reply,removeExpired,publicRoom,PACE,paceOf};

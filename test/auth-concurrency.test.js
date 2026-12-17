@@ -1,7 +1,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {createHttpServer}=require('../http');
-test('overlapping identity checks share work but later requests recheck revocation',async t=>{
+test('overlapping identity checks share work; claims cache until invalidation',async t=>{
  let calls=0,release,revoked=false;
  const gate=new Promise(resolve=>{release=resolve;});
  const auth={async verifyIdToken(token,check){calls++;assert.equal(check,true);await gate;if(revoked)throw Error('revoked');return {uid:token};}};
@@ -18,7 +18,10 @@ test('overlapping identity checks share work but later requests recheck revocati
  release();
  for(const response of await Promise.all(requests))assert.equal(response.status,200);
  revoked=true;
- assert.equal((await post('same')).status,401,'successful claims are never cached after completion');
- assert.equal((await post('same')).status,401,'failures are removed too');
+ assert.equal((await post('same')).status,200,'successful claims cache for 45s (batch 8)');
+ assert.equal(calls,2,'cached claims skip the network verify');
+ server.invalidateTokens('same');
+ assert.equal((await post('same')).status,401,'invalidation forces a revocation recheck at once');
+ assert.equal((await post('same')).status,401,'failures are never cached');
  assert.equal(calls,4);
 });

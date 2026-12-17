@@ -18,9 +18,14 @@ if(production&&(process.env.FIRESTORE_EMULATOR_HOST||process.env.FIREBASE_AUTH_E
 const adminUids=new Set((process.env.ADMIN_UIDS||'').split(',').map(s=>s.trim()).filter(Boolean));
 if(!adminUids.size)throw Error('ADMIN_UIDS must contain at least one Firebase Authentication UID');
 initializeApp({credential:applicationDefault(),projectId});
-const db=getFirestore(databaseId),auth=getAuth(),notifications=createNotifications(),execute=createService(db,Date.now,notifications,{adminUids});
-const maintenance=createMaintenance(db,auth,execute.invalidateRoom,execute.activityAt);
-const server=createHttpServer({auth,execute,admin:createAdmin(db,auth,adminUids,maintenance,execute.invalidateRoom),adminUids,origin,webOrigins,projectId,webApiKey:process.env.FIREBASE_WEB_API_KEY,production,maintenance,notifications});
+const db=getFirestore(databaseId),auth=getAuth(),notifications=createNotifications();
+// Token-cache invalidation lives on the HTTP server, created last; the
+// closures below resolve it at call time (admin actions, self-deletion).
+let server;
+const invalidateTokens=uid=>server?.invalidateTokens(uid);
+const execute=createService(db,Date.now,notifications,{adminUids,invalidateTokens});
+const maintenance=createMaintenance(db,auth,execute.invalidateRoom,execute.activityAt,invalidateTokens);
+server=createHttpServer({auth,execute,admin:createAdmin(db,auth,adminUids,maintenance,execute.invalidateRoom,invalidateTokens),adminUids,origin,webOrigins,projectId,webApiKey:process.env.FIREBASE_WEB_API_KEY,production,maintenance,notifications});
 const cleanup=setInterval(maintenance.run,INTERVAL_MS);
 cleanup.unref();
 server.listen(Number(process.env.PORT||10000),'0.0.0.0',()=>{

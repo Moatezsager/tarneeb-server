@@ -7,7 +7,7 @@ const {removeRoom}=require('./room-lifecycle');
 const {queueDeletion}=require('./account-deletion');
 const {economy,saveEconomy}=require('./account-data');
 const validId=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(x);
-function createAdmin(db,auth,adminUids,maintenance,invalidateRoom){
+function createAdmin(db,auth,adminUids,maintenance,invalidateRoom,invalidateTokens){
   async function describeUsers(users,now=Date.now()){
     const refs=users.flatMap(u=>['users','accountDeletions'].map(name=>db.doc(`${name}/${u.uid}`)));
     const docs=refs.length?await db.getAll(...refs):[];
@@ -102,6 +102,7 @@ function createAdmin(db,auth,adminUids,maintenance,invalidateRoom){
       if(!validId(data.uid)||data.confirm!==data.uid||Object.keys(data).some(k=>!['uid','confirm'].includes(k)))throw new AppError('invalid-argument','اكتب معرّف الحساب لتأكيد الحذف');
       if(adminUids.has(data.uid))throw new AppError('permission-denied','لا يمكن حذف حساب إداري هنا');
       const job=await queueDeletion(db,data.uid,actor);
+      invalidateTokens?.(data.uid);
       if(job.state==='pending')maintenance?.request();
       return job;
     }
@@ -137,7 +138,7 @@ function createAdmin(db,auth,adminUids,maintenance,invalidateRoom){
       // Write the intent before changing Auth; a failed final log remains visibly pending.
       const record=await db.collection('adminAudit').add({actor,action,target:data.uid,disabled:data.disabled,state:'pending',createdAt:Timestamp.now()});
       await auth.updateUser(data.uid,{disabled:data.disabled});
-      if(data.disabled)await auth.revokeRefreshTokens(data.uid);
+      if(data.disabled){await auth.revokeRefreshTokens(data.uid);invalidateTokens?.(data.uid);}
       await record.update({state:'completed'});
       return {updated:true};
     }
@@ -148,6 +149,7 @@ function createAdmin(db,auth,adminUids,maintenance,invalidateRoom){
       // Record intent before touching Auth so a failed final log stays visible.
       const record=await db.collection('adminAudit').add({actor,action,target:data.uid,state:'pending',createdAt:Timestamp.now()});
       await auth.revokeRefreshTokens(data.uid);
+      invalidateTokens?.(data.uid);
       await record.update({state:'completed'});
       return {updated:true};
     }
