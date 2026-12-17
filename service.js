@@ -614,13 +614,13 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
   }
   async function operate(tx,uid,op,d,now,pollDocs,notify,prepared,live){
     if(op==='presence'){
-      keys(d,['online']);if(typeof d.online!=='boolean')fail('invalid-argument','حالة غير صالحة');const me=await profile(tx,uid);
-      // Heartbeats arrive every 60s in a room; writing each one costs a
-      // Firestore write per player per minute. The online window is 200s,
-      // so persisting at most every 150s keeps status continuous; only the
-      // lastSeen granularity coarsens. Going offline always writes.
-      if(d.online&&me.status==='online'&&now-(me.lastSeen?.toMillis?.()||0)<150000)return {status:'ok'};
-      tx.update(ref(`users/${uid}`),{status:d.online?'online':'offline',lastSeen:stamp(now),updatedAt:stamp(now)});return {status:'ok'};
+      keys(d,['online']);if(typeof d.online!=='boolean')fail('invalid-argument','حالة غير صالحة');
+      // Online presence is memory-only (noteActivity in executeMain):
+      // persisting heartbeats cost ~20 reads+writes/hour per idle user.
+      // Going offline still writes once so profile fallbacks agree.
+      if(d.online)return {status:'ok'};
+      const me=await profile(tx,uid);
+      tx.update(ref(`users/${uid}`),{status:'offline',lastSeen:stamp(now),updatedAt:stamp(now)});return {status:'ok'};
     }
     if(op==='ownProfile'){
       keys(d,[]);
@@ -1435,6 +1435,8 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       if(creationWindow.minute!==window)creationWindow={minute:window,count:0};
       if(++creationWindow.count>120)fail('resource-exhausted','غرف جديدة كثيرة الآن؛ حاول بعد دقيقة');
     }
+    if(op==='presence'&&d.online===true){keys(d,['online']);return {status:'ok'};}
+    if(op==='presence'&&d.online===false)lastActivityByUid.delete(uid);
     if(op==='spectate'&&id(d.roomId))return runLocked(d.roomId,()=>executeSpectate(uid,d));
     if(op==='spectate')return executeSpectate(uid,d); // validates and fails
     if(op==='spectateRooms')return executeSpectateRooms(uid,d);

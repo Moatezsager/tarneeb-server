@@ -3,6 +3,7 @@ const http=require('node:http');
 const {readFileSync}=require('node:fs');
 const path=require('node:path');
 const {createHash}=require('node:crypto');
+const {gzipSync}=require('node:zlib');
 const {AppError}=require('./errors');
 const {VERSION,UPGRADE_MESSAGE}=require('./service');
 const statusCodes={'invalid-argument':400,'unauthenticated':401,'permission-denied':403,'not-found':404,'already-exists':409,'failed-precondition':409,'aborted':409,'upgrade-required':426,'resource-exhausted':429,'quota-exhausted':429,'unavailable':503};
@@ -53,7 +54,16 @@ function createHttpServer({auth,execute,admin,adminUids,origin,webApiKey,project
     try{return await pending;}finally{verifying.delete(key);}
   }
   const files=new Map([['/admin',['index.html','text/html']],['/admin/app.js',['app.js','text/javascript']],['/admin/style.css',['style.css','text/css']]].map(([url,[file,type]])=>[url,{content:readFileSync(path.join(__dirname,'public',file)),type}]));
-  function json(res,status,value){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(value));}
+  function json(res,status,value){
+    const body=Buffer.from(JSON.stringify(value));
+    // Poll replies repeat every second per player; gzip roughly halves
+    // them on the wire for negligible CPU at this size.
+    if(body.length>512&&/\bgzip\b/.test(res.req?.headers['accept-encoding']||'')){
+      res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Content-Encoding':'gzip','Vary':'Accept-Encoding'});
+      res.end(gzipSync(body));return;
+    }
+    res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(body);
+  }
   async function adminSession(req){
     const cookie=(req.headers.cookie||'').split(';').map(v=>v.trim()).find(v=>v.startsWith('tarneeb_admin='))?.slice(14);
     if(!cookie)throw new AppError('unauthenticated','سجل الدخول');

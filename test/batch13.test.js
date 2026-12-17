@@ -153,7 +153,9 @@ test('batch13 social: incoming/outgoing requests and invites with badge counts',
 test('batch13 presence: friends online/in-match/offline from memory, watchable public table only',async()=>{
   const h=harness(['aaa','bbb','ccc','ddd','eee']);
   befriend(h,'aaa','bbb');befriend(h,'aaa','ccc');befriend(h,'aaa','ddd');
+  const writesBefore=h.db.writesTo('users/ccc');
   await h.call('ccc','presence',{online:true});
+  assert.equal(h.db.writesTo('users/ccc'),writesBefore,'online heartbeat writes nothing');
   const pub=await startedRoom(h,'bbb');
   const priv=await startedRoom(h,'ddd',{isPublic:false});
   const friends=await h.call('aaa','friends');
