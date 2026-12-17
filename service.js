@@ -493,6 +493,7 @@ function createService(db, clock=Date.now, notifications){
       if(active.exists&&active.data().roomId!==roomId){const old=await tx.get(ref(`rooms/${active.data().roomId}`));if(old.exists&&old.data().protocolVersion===VERSION&&old.data().memberUids.includes(uid)&&old.data().expiresAt.toMillis()>now){if(old.data().status!=='finished')fail('failed-precondition','غادر غرفتك الحالية أولًا');finishedOld=old.data();}}
       if(invitation&&!r.memberUids.includes(invitation.fromUid))fail('failed-precondition','غادر صاحب الدعوة الغرفة');
       if(!r.memberUids.includes(uid)){
+        if((r.kickedUids||[]).includes(uid))fail('permission-denied','طردك المضيف من هذه الغرفة');
         if(!completeProfile(me))fail('failed-precondition','أكمل ملف اللاعب أولًا');
         // A blocked player cannot enter the blocker's room. The joiner's own
         // list rides on the profile already read; the host's list costs one
@@ -546,8 +547,8 @@ function createService(db, clock=Date.now, notifications){
       tx.update(ref(`rooms/${r._id}`),{chat:r.chat,chatCooldown:r.chatCooldown,revision:r.revision,updatedAt:r.updatedAt});
       return reply(r,state,uid,now);
     }
-    if(['poll','fillBots','start','move','nextRound','readyRound','leave','rematchVote'].includes(op)){
-      if(op!=='poll')keys(d,op==='move'?['roomId','action','value','expectedRevision']:op==='readyRound'?['roomId','round']:op==='rematchVote'?['roomId','accept']:['roomId']);
+    if(['poll','fillBots','start','move','nextRound','readyRound','leave','rematchVote','kick'].includes(op)){
+      if(op!=='poll')keys(d,op==='move'?['roomId','action','value','expectedRevision']:op==='readyRound'?['roomId','round']:op==='rematchVote'?['roomId','accept']:op==='kick'?['roomId','targetUid']:['roomId']);
       const entry=await roomData(tx,d.roomId,op==='poll'||op==='leave',pollDocs);
       if(!entry){
         if(op==='leave')return {status:'left'};
@@ -560,7 +561,7 @@ function createService(db, clock=Date.now, notifications){
       // Poll snapshots are shared from cache; never mutate their objects.
       if(pollDocs){r={...r,players:r.players.map(p=>({...p}))};secret={...secret,presence:{...secret.presence}};}
       if(op==='leave'&&!r.memberUids.includes(uid))return {status:'left'};
-      if(!r.memberUids.includes(uid))fail('permission-denied','لم تعد عضوًا في الغرفة');
+      if(!r.memberUids.includes(uid))fail('permission-denied',(r.kickedUids||[]).includes(uid)?'طردك المضيف من الغرفة':'لم تعد عضوًا في الغرفة');
       if(op==='leave'){
         removeMember(r,secret,uid);
         r.rematchVotes=(r.rematchVotes||[]).filter(v=>v!==uid);
@@ -572,6 +573,25 @@ function createService(db, clock=Date.now, notifications){
           if(active.data()?.roomId===d.roomId)tx.delete(active.ref);
         }
         return {status:'left'};
+      }
+      if(op==='kick'){
+        if(!id(d.targetUid))fail('invalid-argument','لاعب غير صالح');
+        if(uid!==r.hostId)fail('permission-denied','المضيف فقط يطرد اللاعبين');
+        // No kicking mid-match: the seat is in the game state and rewards
+        // only pay members at the finish, so a host could kick the leader
+        // to steal the result. A disconnected seat is bot-played anyway.
+        if(r.status==='playing')fail('failed-precondition','لا يمكن الطرد أثناء اللعب؛ انتظر نهاية المباراة');
+        if(d.targetUid===uid)fail('invalid-argument','لا يمكنك طرد نفسك؛ غادر الغرفة بدلًا من ذلك');
+        if(!r.memberUids.includes(d.targetUid))fail('failed-precondition','اللاعب غير موجود في الغرفة');
+        removeMember(r,secret,d.targetUid);
+        r.rematchVotes=(r.rematchVotes||[]).filter(v=>v!==d.targetUid);
+        // Kicked players cannot rejoin this room; the list is stripped from
+        // every room view and capped, rooms are short-lived.
+        r.kickedUids=[...(r.kickedUids||[]).filter(v=>v!==d.targetUid),d.targetUid].slice(-32);
+        roomPresence.get(d.roomId)?.delete(d.targetUid);
+        state=startRematch(r,secret,state,now);
+        await saveRoom(tx,r,secret,state,now);
+        return reply(r,state,uid,now);
       }
       if(op==='rematchVote'){
         if(r.status!=='finished')fail('failed-precondition','إعادة المباراة متاحة بعد انتهاء المباراة فقط');
