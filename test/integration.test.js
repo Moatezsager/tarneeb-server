@@ -421,12 +421,15 @@ test('gold rewards are awarded once at completed match and excluded from solo bo
     const outcomes=await Promise.all([call(host,'poll',{roomId}),call(host,'poll',{roomId})]);
     assert(outcomes.every(outcome=>outcome.view.winner===seat&&outcome.room.status==='finished'));
     assert(outcomes.every(outcome=>outcome.view.tricks===11));
-    for(const collection of ['rooms','roomSecrets'])assert(!(await db.doc(`${collection}/${roomId}`).get()).exists);
-    assert(!(await db.doc(`activeRooms/${host}`).get()).exists);
-    assert.deepEqual((await call(host,'poll',{roomId})).view.hand,[]);
-    await reject(call('outsider','poll',{roomId}),'not-found');
+    // The finished room stays for the rematch vote window; the result
+    // snapshot and rewards behave as before.
+    for(const collection of ['rooms','roomSecrets'])assert((await db.doc(`${collection}/${roomId}`).get()).exists);
+    assert.equal((await call(host,'activeRoom')).roomId,roomId);
+    const finished=await call(host,'poll',{roomId});
+    assert.deepEqual(finished.view.hand,[]);assert.deepEqual(finished.room.rematchVotes,[]);assert.equal(finished.room.rematchOpen,true);
+    await reject(call('outsider','poll',{roomId}),'permission-denied');
     if(host==='goldHost'){
-      assert(!(await db.doc('activeRooms/goldGuest').get()).exists);
+      assert((await db.doc('activeRooms/goldGuest').get()).exists);
       assert.equal((await call('goldGuest','poll',{roomId})).view.seat,started.room.players.find(p=>p.uid==='goldGuest').index);
     }
     assert.equal((await call(host,'store')).gold,host==='goldHost'?20:0);

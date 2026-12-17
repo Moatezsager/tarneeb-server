@@ -8,7 +8,7 @@ const engine = require('./engine');
 const {completeProfile,validateProfileEdit}=require('./profile');
 const {removeMember,removeRoom}=require('./room-lifecycle');
 const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS}=require('./account-data');
-const VERSION=3, HOUR=3600000;
+const VERSION=3, HOUR=3600000, REMATCH_MS=120000;
 // The hub sends a presence heartbeat every 3 minutes; the previous 150s window
 // showed a seated player as offline for 30s between beats. Keep a margin.
 const ONLINE_MS=200000;
@@ -77,6 +77,27 @@ function nextDeadline(state,room,now){
   state.turn_seconds=human?25:state.phase==='swapping'?3:1.6;
   state.turnDueAt=now+(state.phase==='collecting'?2200:state.phase==='round_end'?15000:state.turn_seconds*1000);
 }
+// Rematch: a finished room stays for REMATCH_MS while remaining humans vote.
+// All remaining humans voting yes starts immediately; at the deadline silent
+// seats are pruned to bots and the voters start. Nobody is forced in: leaving
+// or declining removes the seat, which a bot then fills. Returns the new
+// state when a match starts, otherwise the finished state unchanged.
+function startRematch(r,secret,state,now){
+  if(r.status!=='finished'||!r.players.length)return state;
+  const votes=new Set(r.rematchVotes||[]);
+  if(!votes.size)return state;
+  if(now>=(r.rematchUntil||0)){
+    for(const p of [...r.players])if(!votes.has(p.uid))removeMember(r,secret,p.uid);
+    if(!r.players.length)return state;
+  }else if(!r.players.every(p=>votes.has(p.uid)))return state;
+  if(!r.players.some(p=>p.uid===r.hostId)){r.hostId=r.players[0].uid;r.hostName=r.players[0].name;}
+  r.botSeats=[0,1,2,3].filter(i=>!r.players.some(p=>p.index===i));
+  shuffleSeats(r);
+  const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i)?.name||['سالم','عمر','خالد','علي'][i]);
+  const next=engine.start(names,r.target,r.difficulty);next.swap_preview={};gate(next,'reveal',4500,now);
+  r.status='playing';r.chat=[];r.chatCooldown={};delete r.rematchVotes;delete r.rematchUntil;
+  return next;
+}
 // Catch up on scheduled deadlines after a disconnect or a throttled tab:
 // each step's next deadline is based on when the step was due, not on when a
 // poll happened to arrive, so a returning table does not crawl one step per
@@ -119,9 +140,16 @@ function reply(room,state,uid,now){
   let view={};
   if(state){view=engine.view(state,p.index);view.presentation_remaining=Math.max(0,(state.presentationUntil-now)/1000);view.turn_remaining=Math.max(0,(state.turnDueAt-now)/1000);view.humans=Array.from({length:4},(_,i)=>room.players.some(p=>p.index===i&&p.status==='connected'));if(state.presentation){view.legal=[];view.available_bids=[];}
     // The client renders last_trick, trap, results and hand_counts only; sending full history on every poll wastes bandwidth.
-    delete view.history;delete view.played;delete view.round_start_scores;}
+    delete view.history;delete view.played;delete view.round_start_scores;
+    if(room.status==='finished'){view.hand=[];view.legal=[];view.available_bids=[];}}
   if(state?.phase==='round_end'&&state.winner<0){view.ready_seats=readySeats(state,room);delete view.readyUids;}
-  return {room:{...publicRoom(room),chat:(room.chat||[]).filter(message=>!message.bot||now-message.at<=10000)},view,serverTime:now};
+  const out={room:{...publicRoom(room),chat:(room.chat||[]).filter(message=>!message.bot||now-message.at<=10000)},view,serverTime:now};
+  if(room.status==='finished'){
+    out.room.rematchVotes=[...(room.rematchVotes||[])];
+    out.room.rematchUntil=room.rematchUntil||0;
+    out.room.rematchOpen=now<(room.rematchUntil||0);
+  }
+  return out;
 }
 function createService(db, clock=Date.now, notifications){
   // shortcut: single-instance memory limits reset on restart; share counters before scaling out.
@@ -179,16 +207,19 @@ function createService(db, clock=Date.now, notifications){
     if(state?.winner>=0&&r.status!=='finished'){
       // One hour, not five minutes: a winner who disconnects at the final
       // trick still sees the result and reward when they return.
-      r.status='finished';r.expiresAt=stamp(now+HOUR);roomPresence.delete(r._id);
+      // The room stays finished for the rematch vote window; maintenance
+      // stale cleanup removes it minutes later. The roomResults snapshot
+      // keeps the result readable for an hour after that, as before.
+      // Rewards are awarded here, once: this branch only runs on the
+      // playing->finished transition, later saves see status finished.
+      r.status='finished';r.expiresAt=stamp(now+HOUR);r.rematchVotes=[];r.rematchUntil=now+REMATCH_MS;
       const result=reply(r,state,r.players[0].uid,now);
       result.room.chat=[];
-      result.view.hand=[];
-      result.view.legal=[];
-      result.view.available_bids=[];
+      delete result.room.rematchVotes;delete result.room.rematchUntil;delete result.room.rematchOpen;
       const players=await tx.getAll(...r.players.map(p=>ref(`users/${p.uid}`)));
       const accounts=await Promise.all(players.map(doc=>economy(tx,db,doc.id,doc.data()||{})));
-      await removeRoom(tx,db,r._id,r.memberUids);
       tx.set(ref(`roomResults/${r._id}`),{memberUids:r.memberUids,room:result.room,view:result.view,expiresAt:r.expiresAt});
+      tx.set(ref(`rooms/${r._id}`),r);tx.set(ref(`roomSecrets/${r._id}`),{...secret,state:JSON.stringify(state),expiresAt:r.expiresAt});
       // Award once in the same transaction as the terminal state; legacy profile points are not trusted.
       for(let i=0;i<players.length;i++){
         const doc=players[i],p=r.players[i],account=accounts[i],won=p.index===state.winner;
@@ -200,6 +231,20 @@ function createService(db, clock=Date.now, notifications){
       return;
     }
     tx.set(ref(`rooms/${r._id}`),r);tx.set(ref(`roomSecrets/${r._id}`),{...secret,state:state?JSON.stringify(state):'',expiresAt:r.expiresAt});
+  }
+  // Leaving a finished room implicitly (create/join elsewhere) removes the
+  // seat like leave does and may complete the rematch vote for the rest.
+  // Callers must finish their own transaction reads before calling: this
+  // reads the secret, then writes.
+  async function detachFinished(tx,uid,old,now){
+    const secretDoc=await tx.get(ref(`roomSecrets/${old._id}`));
+    if(!secretDoc.exists)return;
+    const secret=secretDoc.data(),state=secret.state?JSON.parse(secret.state):null;
+    removeMember(old,secret,uid);
+    old.rematchVotes=(old.rematchVotes||[]).filter(v=>v!==uid);
+    roomPresence.get(old._id)?.delete(uid);
+    if(!old.players.length){await removeRoom(tx,db,old._id,[uid]);return;}
+    await saveRoom(tx,old,secret,startRematch(old,secret,state,now),now);
   }
   async function operate(tx,uid,op,d,now,pollDocs,notify,prepared){
     if(op==='presence'){
@@ -412,10 +457,13 @@ function createService(db, clock=Date.now, notifications){
     if(op==='createRoom'){
       keys(d,['mode','target','difficulty','isPublic','password']);if(d.mode!=='FFA'||![31,61,101].includes(d.target)||![0,1,2].includes(d.difficulty)||typeof d.isPublic!=='boolean')fail('invalid-argument','إعدادات غرفة غير صالحة');const password=str(d.password??'',0,64);
       if(password&&password.length<4)fail('invalid-argument','كلمة مرور الغرفة 4 أحرف على الأقل');
-      const me=await profile(tx,uid),active=await tx.get(ref(`activeRooms/${uid}`));if(!completeProfile(me))fail('failed-precondition','أكمل ملف اللاعب أولًا');if(active.exists){const old=await tx.get(ref(`rooms/${active.data().roomId}`));if(old.exists&&old.data().protocolVersion===VERSION&&old.data().memberUids.includes(uid)&&old.data().expiresAt.toMillis()>now)fail('failed-precondition','غادر غرفتك الحالية أولًا');}
+      const me=await profile(tx,uid),active=await tx.get(ref(`activeRooms/${uid}`));if(!completeProfile(me))fail('failed-precondition','أكمل ملف اللاعب أولًا');
+      let finishedOld=null;
+      if(active.exists){const old=await tx.get(ref(`rooms/${active.data().roomId}`));if(old.exists&&old.data().protocolVersion===VERSION&&old.data().memberUids.includes(uid)&&old.data().expiresAt.toMillis()>now){if(old.data().status!=='finished')fail('failed-precondition','غادر غرفتك الحالية أولًا');finishedOld=old.data();}}
       const alphabet='ABCDEFGHJKLMNPQRSTUVWXYZ23456789',bytes=randomBytes(6),code=Array.from(bytes,x=>alphabet[x%alphabet.length]).join(''),roomId=`v${VERSION}_${code}`;
       const collision=await tx.getAll(ref(`rooms/${roomId}`),ref(`roomResults/${roomId}`));
       if(collision.some(doc=>doc.exists))fail('aborted','أعد إنشاء الغرفة');
+      if(finishedOld)await detachFinished(tx,uid,finishedOld,now);
       const r={_id:roomId,protocolVersion:VERSION,code,hostId:uid,hostName:me.name,status:'waiting',isPublic:d.isPublic,locked:!!password,mode:d.mode,target:d.target,difficulty:d.difficulty,players:[player(me,0)],botSeats:[],memberUids:[uid],revision:0,createdAt:stamp(now),updatedAt:stamp(now),expiresAt:stamp(now+6*HOUR)};
       const salt=prepared?.salt||randomBytes(16).toString('hex');
       const secret={salt,passwordHash:password?(prepared?.passwordHash||await passwordHash(password,salt)):'',presence:{[uid]:now}};
@@ -441,7 +489,8 @@ function createService(db, clock=Date.now, notifications){
       }else {const code=str(d.code,6,6).toUpperCase();if(!/^[A-Z2-9]{6}$/.test(code))fail('invalid-argument','رمز غير صالح');roomId=`v${VERSION}_${code}`;}
       const [r,secret,state]=await roomData(tx,roomId),me=await profile(tx,uid),active=await tx.get(ref(`activeRooms/${uid}`));
       if(r.status==='finished'||state?.winner>=0)fail('failed-precondition','انتهت المباراة');
-      if(active.exists&&active.data().roomId!==roomId){const old=await tx.get(ref(`rooms/${active.data().roomId}`));if(old.exists&&old.data().protocolVersion===VERSION&&old.data().memberUids.includes(uid)&&old.data().expiresAt.toMillis()>now)fail('failed-precondition','غادر غرفتك الحالية أولًا');}
+      let finishedOld=null;
+      if(active.exists&&active.data().roomId!==roomId){const old=await tx.get(ref(`rooms/${active.data().roomId}`));if(old.exists&&old.data().protocolVersion===VERSION&&old.data().memberUids.includes(uid)&&old.data().expiresAt.toMillis()>now){if(old.data().status!=='finished')fail('failed-precondition','غادر غرفتك الحالية أولًا');finishedOld=old.data();}}
       if(invitation&&!r.memberUids.includes(invitation.fromUid))fail('failed-precondition','غادر صاحب الدعوة الغرفة');
       if(!r.memberUids.includes(uid)){
         if(!completeProfile(me))fail('failed-precondition','أكمل ملف اللاعب أولًا');
@@ -477,6 +526,7 @@ function createService(db, clock=Date.now, notifications){
         }
         const seat=[0,1,2,3].find(i=>!r.players.some(p=>p.index===i));r.players.push(player(me,seat));r.botSeats=(r.botSeats||[]).filter(i=>i!==seat);r.memberUids.push(uid);
       }
+      if(finishedOld)await detachFinished(tx,uid,finishedOld,now);
       secret.presence[uid]=now;notePresence(roomId,uid,now);await saveRoom(tx,r,secret,state,now);tx.set(ref(`activeRooms/${uid}`),{roomId});if(invitation)tx.delete(ref(`roomInvites/${d.inviteId}`));return reply(r,state,uid,now);
     }
     if(op==='chat'){
@@ -496,8 +546,8 @@ function createService(db, clock=Date.now, notifications){
       tx.update(ref(`rooms/${r._id}`),{chat:r.chat,chatCooldown:r.chatCooldown,revision:r.revision,updatedAt:r.updatedAt});
       return reply(r,state,uid,now);
     }
-    if(['poll','fillBots','start','move','nextRound','readyRound','leave'].includes(op)){
-      if(op!=='poll')keys(d,op==='move'?['roomId','action','value','expectedRevision']:op==='readyRound'?['roomId','round']:['roomId']);
+    if(['poll','fillBots','start','move','nextRound','readyRound','leave','rematchVote'].includes(op)){
+      if(op!=='poll')keys(d,op==='move'?['roomId','action','value','expectedRevision']:op==='readyRound'?['roomId','round']:op==='rematchVote'?['roomId','accept']:['roomId']);
       const entry=await roomData(tx,d.roomId,op==='poll'||op==='leave',pollDocs);
       if(!entry){
         if(op==='leave')return {status:'left'};
@@ -513,16 +563,55 @@ function createService(db, clock=Date.now, notifications){
       if(!r.memberUids.includes(uid))fail('permission-denied','لم تعد عضوًا في الغرفة');
       if(op==='leave'){
         removeMember(r,secret,uid);
+        r.rematchVotes=(r.rematchVotes||[]).filter(v=>v!==uid);
         roomPresence.get(d.roomId)?.delete(uid);
         if(r.players.length===0){roomPresence.delete(d.roomId);await removeRoom(tx,db,d.roomId,[uid]);}
         else {
           const active=await tx.get(ref(`activeRooms/${uid}`));
-          await saveRoom(tx,r,secret,state,now);
+          await saveRoom(tx,r,secret,startRematch(r,secret,state,now),now);
           if(active.data()?.roomId===d.roomId)tx.delete(active.ref);
         }
         return {status:'left'};
       }
-      if(op==='poll'&&r.status==='finished')return reply(r,state,uid,now);
+      if(op==='rematchVote'){
+        if(r.status!=='finished')fail('failed-precondition','إعادة المباراة متاحة بعد انتهاء المباراة فقط');
+        if(typeof d.accept!=='boolean')fail('invalid-argument','تصويت غير صالح');
+        if(now>=(r.rematchUntil||0))fail('failed-precondition','انتهت مهلة إعادة المباراة');
+        if(!d.accept){
+          // Declining is leaving: the seat becomes a bot and the remaining
+          // voters can start without waiting for the deadline.
+          removeMember(r,secret,uid);
+          r.rematchVotes=(r.rematchVotes||[]).filter(v=>v!==uid);
+          roomPresence.get(d.roomId)?.delete(uid);
+          if(r.players.length===0){roomPresence.delete(d.roomId);await removeRoom(tx,db,d.roomId,[uid]);}
+          else {
+            const active=await tx.get(ref(`activeRooms/${uid}`));
+            await saveRoom(tx,r,secret,startRematch(r,secret,state,now),now);
+            if(active.data()?.roomId===d.roomId)tx.delete(active.ref);
+          }
+          return {status:'declined'};
+        }
+        r.rematchVotes=[...new Set([...(r.rematchVotes||[]),uid])];
+        state=startRematch(r,secret,state,now);
+        await saveRoom(tx,r,secret,state,now);
+        return reply(r,state,uid,now);
+      }
+      if(op==='poll'&&r.status==='finished'){
+        notePresence(d.roomId,uid,now,d.latencyMs);
+        for(const p of r.players){
+          const entry=roomPresence.get(d.roomId)?.get(p.uid);
+          if(entry?.latencyMs>0){p.latencyMs=entry.latencyMs;p.latencyAt=entry.latencyAt;}
+          p.status=now-presenceAt(d.roomId,secret,p.uid)>45000?'disconnected':'connected';
+        }
+        // Deadline reached with votes pending: silent seats become bots.
+        state=startRematch(r,secret,state,now);
+        if(r.status==='playing'){
+          if(pollDocs)return null;
+          await saveRoom(tx,r,secret,state,now);
+          if(!r.memberUids.includes(uid))return {status:'left'};
+        }
+        return reply(r,state,uid,now);
+      }
       let changed=state?.winner>=0;
       // Presence is memory-only now: recording it never writes Firestore.
       // Disconnect threshold (45s), waiting-seat pruning (120s) and host
