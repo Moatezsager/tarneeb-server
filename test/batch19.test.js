@@ -174,7 +174,8 @@ test('tied scores share a rank; solo bot match records bots and no rating move',
   assert.equal(entry.gold,4,'no match gold solo; play mission only');
   assert.equal(entry.pace,'normal');
   assert.ok(entry.players.every(p=>p.human===false&&p.uid===''));
-  assert.deepEqual(entry.players.map(p=>p.score).sort((a,b)=>b-a),[35,10,-5]);
+  assert.deepEqual(entry.players.map(p=>p.score).sort((a,b)=>b-a),
+    [0,1,2,3].filter(seat=>seat!==soloSeat).map(seat=>scores[seat]).sort((a,b)=>b-a));
 });
 
 test('leaver is recorded honestly: left, not won, no gold, rating still settles',async()=>{

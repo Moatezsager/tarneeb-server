@@ -25,6 +25,21 @@ const ONLINE_MS=200000;
 // Batch 13 spectating: public unlocked tables only, a small in-memory
 // audience per room, and a poll cadence the client is told to keep.
 const MAX_SPECTATORS=20,SPECTATOR_POLL_MS=3000,SPECTATOR_TTL_MS=15000;
+// Batch 20 table stickers: twelve friendly Libyan phrases, whitelist ids
+// only, never free text. Stickers are ephemeral table talk, so they live
+// in process memory (single instance, like presence) and cost zero
+// Firestore reads/writes; a restart simply forgets the last few seconds.
+const STICKERS=new Set(['ya_salam','sahhit','haya_bina','warta','kasartaha','biltawfiq',
+  'laaba_hilwa','asif','istanna','bravo','ya_satir','tamam']);
+const STICKER_TTL_MS=7000;
+const roomStickers=new Map(); // roomId -> [{id,uid,seat,sticker,at}]
+function stickerView(roomId,now,stripUid=false){
+  const list=roomStickers.get(roomId);if(!list)return [];
+  const fresh=list.filter(item=>now-item.at<STICKER_TTL_MS);
+  if(!fresh.length){roomStickers.delete(roomId);return [];}
+  if(fresh.length!==list.length)roomStickers.set(roomId,fresh);
+  return fresh.map(item=>stripUid?{id:item.id,seat:item.seat,sticker:item.sticker,at:item.at}:{...item});
+}
 const CATALOG=[
   {id:'emerald',kind:'frame',name:'إطار الزمرد',price:100},
   {id:'royal',kind:'frame',name:'الإطار الملكي',price:250},
@@ -87,7 +102,7 @@ const normalizeRoomCode=x=>typeof x==='string'?x.replace(/[\s-]+/g,'').toUpperCa
 const validRoomCode=x=>/^[A-Z2-9]{6}$/.test(x);
 // joinable/full count humans only: a waiting room filled with bots still
 // accepts a human who replaces a bot seat, exactly as joinRoom allows.
-function publicRoom(r){const {secret,code,gameState,chatCooldown,chat,botReaction,memberUids,kickedUids,rematchVotes,rematchUntil,progressionByUid,...data}=r;const humans=(r.players||[]).length;return {...data,tableSkin:tableSkinOf(r.tableSkin),pace:r.pace==='fast'?'fast':'normal',quickMatch:r.quickMatch===true,quickStartAt:r.quickStartAt?.toMillis?.()||0,full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
+function publicRoom(r){const {secret,code,gameState,chatCooldown,chat,botReaction,stickers,memberUids,kickedUids,rematchVotes,rematchUntil,progressionByUid,...data}=r;const humans=(r.players||[]).length;return {...data,tableSkin:tableSkinOf(r.tableSkin),pace:r.pace==='fast'?'fast':'normal',quickMatch:r.quickMatch===true,quickStartAt:r.quickStartAt?.toMillis?.()||0,full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
 // Room pace (batch 4): optional createRoom field, protocol 3 unchanged.
 // Rooms created before it (and old clients) have no pace and stay normal.
 // Fast shortens presentation/bot/collect waits most and the human turn to
@@ -230,7 +245,7 @@ function reply(room,state,uid,now){
     delete view.history;delete view.played;delete view.round_start_scores;delete view.idleStreak;
     if(room.status==='finished'){view.hand=[];view.legal=[];view.available_bids=[];}}
   if(state?.phase==='round_end'&&state.winner<0){view.ready_seats=readySeats(state,room);delete view.readyUids;}
-  const out={room:{...publicRoom(room),code:room.code,chat:(room.chat||[]).filter(message=>!message.bot||now-message.at<=10000)},view,serverTime:now};
+  const out={room:{...publicRoom(room),code:room.code,stickers:stickerView(room._id,now),chat:(room.chat||[]).filter(message=>!message.bot||now-message.at<=10000)},view,serverTime:now};
   if(room.status==='finished'){
     // Only the seat owner's own progression, never the whole map.
     if(room.progressionByUid?.[uid])view.progression={...room.progressionByUid[uid]};
@@ -274,7 +289,7 @@ function spectatorView(room,state,now,spectators){
     room:{_id:room._id,hostName:room.hostName,status:room.status,isPublic:true,locked:false,
       mode:room.mode,target:room.target,difficulty:room.difficulty,tableSkin:tableSkinOf(room.tableSkin),
       pace:room.pace==='fast'?'fast':'normal',players:seats.filter(seat=>seat.human),
-      seats,botSeats:[...(room.botSeats||[])],spectators,
+      seats,botSeats:[...(room.botSeats||[])],spectators,stickers:stickerView(room._id,now,true),
       createdAt:room.createdAt.toMillis(),updatedAt:room.updatedAt.toMillis(),
       expiresAt:room.expiresAt.toMillis()},
     view};
@@ -304,6 +319,10 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
   // for 5 minutes; a successful code join clears the entry. Resets on
   // restart, like rateLimits above.
   const codeGuesses=new Map(); // uid -> {times:[],blockedUntil}
+  // Batch 20 sticker flood gate, memory only: 1.5s between stickers and
+  // at most 4 per rolling 20s per player, plus a per-room bot budget.
+  const stickerGate=new Map(); // uid -> [at,...]
+  const botStickerAt=new Map(); // roomId -> at
   function noteCodeFailure(uid,now){
     let entry=codeGuesses.get(uid);
     if(!entry){entry={times:[],blockedUntil:0};codeGuesses.set(uid,entry);
@@ -1398,7 +1417,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
   // rejoin, and cancel/removeFriend delete already-deleted relations.
   // Economy, gold, purchases, room creation, chat and admin-adjacent
   // operations keep their receipts.
-  const receiptlessOps=new Set(['move','fillBots','readyRound','nextRound','leave','joinRoom','cancelFriend','cancelInvite','removeFriend','quickMatch']);
+  const receiptlessOps=new Set(['move','fillBots','readyRound','nextRound','leave','joinRoom','cancelFriend','cancelInvite','removeFriend','quickMatch','sticker']);
   // Batch 13 spectating. Read-only and seatless: the spectator never
   // advances the game, chats, votes or writes anything; member polls
   // remain the only clock. Admission checks blocks in both directions
@@ -1485,6 +1504,57 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
         spectators:spectatorCount(r._id,now),updatedAt:r.updatedAt.toMillis()}));
     return {items,serverTime:now,pollAfterMs:10000};
   }
+  // Batch 20: a sticker never touches Firestore. Membership/status come
+  // from the live entry or the shared 5s poll snapshot (bounded reads,
+  // usually zero while playing), the sticker itself rides memory and the
+  // ordinary poll/spectate replies. No receipt: a retry may repeat one
+  // friendly sticker, bounded by the flood gate below.
+  async function executeSticker(uid,d){
+    keys(d,['roomId','sticker']);
+    if(!id(d.roomId))fail('invalid-argument','رمز غرفة غير صالح');
+    if(!STICKERS.has(d.sticker))fail('invalid-argument','ملصق غير معروف');
+    const now=clock(),roomId=d.roomId;
+    const entry=liveRooms.get(roomId);
+    let r,state;
+    if(entry){r=entry.r;state=entry.state;}
+    else{
+      const docs=await pollSnapshot(roomId,now);
+      if(!docs[0].exists)fail('not-found','الغرفة غير موجودة');
+      r=docs[0].data();
+      const secret=docs[1]?.data();
+      state=secret?.state?JSON.parse(secret.state):null;
+      if(r.protocolVersion!==VERSION||r.expiresAt.toMillis()<=now)fail('not-found','الغرفة غير موجودة');
+    }
+    const sender=r.players.find(p=>p.uid===uid);
+    if(!sender||!r.memberUids.includes(uid))fail('permission-denied','الملصقات لأعضاء الغرفة فقط');
+    if(r.status==='finished'&&now>=(r.rematchUntil||0))fail('failed-precondition','انتهت الغرفة');
+    const times=(stickerGate.get(uid)||[]).filter(at=>now-at<20000);
+    if(times.length&&now-times.at(-1)<1500)fail('resource-exhausted','انتظر لحظة بين الملصقات');
+    if(times.length>=4)fail('resource-exhausted','ملصقات كثيرة؛ انتظر قليلًا');
+    times.push(now);
+    if(stickerGate.size>=10000)stickerGate.delete(stickerGate.keys().next().value);
+    stickerGate.set(uid,times);
+    notePresence(roomId,uid,now);
+    const list=roomStickers.get(roomId)||[];
+    list.push({id:randomBytes(9).toString('hex'),uid,seat:sender.index,sticker:d.sticker,at:now});
+    roomStickers.delete(roomId);roomStickers.set(roomId,list.slice(-8));
+    while(roomStickers.size>512)roomStickers.delete(roomStickers.keys().next().value);
+    // A sticker is a human action: it wakes an idle seat like chat does.
+    if(entry&&wakeSeat(state,r,uid,now))entry.dirtySecret=true;
+    // Bots answer rarely and warmly, at most once a minute per room, and
+    // only mid-match; the reply rides the next poll a second later.
+    const botSeats=(r.botSeats||[]).filter(seat=>!r.players.some(p=>p.index===seat));
+    if(r.status==='playing'&&botSeats.length&&now-(botStickerAt.get(roomId)||0)>=60000&&Math.random()<0.18){
+      botStickerAt.set(roomId,now);
+      const replies={ya_salam:'bravo',kasartaha:'ya_satir',warta:'istanna',bravo:'sahhit',
+        laaba_hilwa:'ya_salam',haya_bina:'tamam',biltawfiq:'sahhit',asif:'tamam'};
+      const seat=botSeats[Math.floor(Math.random()*botSeats.length)];
+      list.push({id:randomBytes(9).toString('hex'),uid:`bot:${seat}`,seat,
+        sticker:replies[d.sticker]||'tamam',at:now+900});
+      roomStickers.set(roomId,list.slice(-8));
+    }
+    return reply(r,state,uid,now);
+  }
   async function executeMain(uid,input){
     if(!id(uid))fail('unauthenticated','سجل دخولك أولًا');keys(input,['op','payload','requestId','protocolVersion']);if(input.protocolVersion!==VERSION)fail('upgrade-required',UPGRADE_MESSAGE);
     const op=str(input.op,1,32),d=input.payload??{},mutation=!readOps.has(op);if(mutation&&(!id(input.requestId)||input.requestId.length<16))fail('invalid-argument','معرّف عملية مطلوب');
@@ -1511,6 +1581,8 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       if(++creationWindow.count>120)fail('resource-exhausted','غرف جديدة كثيرة الآن؛ حاول بعد دقيقة');
     }
     if(op==='presence'&&d.online===true){keys(d,['online']);return {status:'ok'};}
+    if(op==='sticker'&&id(d.roomId))return runLocked(d.roomId,()=>executeSticker(uid,d));
+    if(op==='sticker')return executeSticker(uid,d); // validates and fails
     if(op==='presence'&&d.online===false)lastActivityByUid.delete(uid);
     if(op==='spectate'&&id(d.roomId))return runLocked(d.roomId,()=>executeSpectate(uid,d));
     if(op==='spectate')return executeSpectate(uid,d); // validates and fails
@@ -1757,7 +1829,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
   }
   execute.invalidateRoom=roomId=>{
     pollCache.delete(roomId);roomPresence.delete(roomId);
-    liveRooms.delete(roomId);loadMiss.delete(roomId);spectatorRooms.delete(roomId);
+    liveRooms.delete(roomId);loadMiss.delete(roomId);spectatorRooms.delete(roomId);roomStickers.delete(roomId);botStickerAt.delete(roomId);
   };
   execute.activityAt=()=>lastActivityAt;
   execute.stats=stats;
@@ -1785,4 +1857,4 @@ async function removeExpired(db,ref,cutoff){
     return true;
   });
 }
-module.exports={createService,VERSION,UPGRADE_MESSAGE,AUTOPILOT_SECONDS,ONLINE_MS,MAX_SPECTATORS,SPECTATOR_POLL_MS,presenceView,spectatorView,advance,reply,removeExpired,publicRoom,PACE,paceOf,progressView};
+module.exports={createService,VERSION,UPGRADE_MESSAGE,AUTOPILOT_SECONDS,ONLINE_MS,MAX_SPECTATORS,SPECTATOR_POLL_MS,presenceView,spectatorView,advance,reply,removeExpired,publicRoom,PACE,paceOf,progressView,STICKERS};
