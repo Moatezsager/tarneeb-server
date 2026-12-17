@@ -6,7 +6,8 @@ const BIDS = [0,2,3,4,5,7,8,9,10,11,12,13];
 const QUEEN = 10, ACE = 12;
 const suit = c => Math.floor(c / 13);
 const rank = c => c % 13 + 2;
-const cardName = c => ['2','3','4','5','6','7','8','9','10','الكوال','المجيرة','الري','A'][c % 13] + ' ' + ['♥','♠','♦','♣'][suit(c)];
+// Suit names, not glyphs: the client fonts carry no suit characters (batch 21).
+const cardName = c => ['2','3','4','5','6','7','8','9','10','الكوال','المجيرة','الري','A'][c % 13] + ' ' + ['الكوبي','السباتي','الديناري','الكبة'][suit(c)];
 const clone = x => structuredClone(x);
 const sortHand = h => h.sort((a,b) => suit(a)-suit(b) || rank(b)-rank(a));
 const beats = (a,b) => (suit(a)===0 && suit(b)!==0) || (suit(a)===suit(b) && rank(a)>rank(b));
