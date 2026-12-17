@@ -7,7 +7,7 @@ const {AppError:HttpsError} = require('./errors');
 const engine = require('./engine');
 const {completeProfile,validateProfileEdit}=require('./profile');
 const {removeMember,removeRoom}=require('./room-lifecycle');
-const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS}=require('./account-data');
+const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS,progressView,ratingTier,libyaDay,previousDay,dailyReward}=require('./account-data');
 const {queueDeletion}=require('./account-deletion');
 const {maskProfanity,containsProfanity}=require('./profanity');
 const VERSION=3, HOUR=3600000, REMATCH_MS=120000, QUICK_START_MS=12000;
@@ -59,7 +59,7 @@ const blockedIds=p=>(Array.isArray(p?.blocked)?p.blocked:[]).map(b=>typeof b==='
 const hasBlocked=(p,other)=>blockedIds(p).includes(other);
 // joinable/full count humans only: a waiting room filled with bots still
 // accepts a human who replaces a bot seat, exactly as joinRoom allows.
-function publicRoom(r){const {secret,gameState,chatCooldown,chat,botReaction,memberUids,kickedUids,rematchVotes,rematchUntil,...data}=r;const humans=(r.players||[]).length;return {...data,pace:r.pace==='fast'?'fast':'normal',quickMatch:r.quickMatch===true,quickStartAt:r.quickStartAt?.toMillis?.()||0,full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
+function publicRoom(r){const {secret,gameState,chatCooldown,chat,botReaction,memberUids,kickedUids,rematchVotes,rematchUntil,progressionByUid,...data}=r;const humans=(r.players||[]).length;return {...data,pace:r.pace==='fast'?'fast':'normal',quickMatch:r.quickMatch===true,quickStartAt:r.quickStartAt?.toMillis?.()||0,full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
 // Room pace (batch 4): optional createRoom field, protocol 3 unchanged.
 // Rooms created before it (and old clients) have no pace and stay normal.
 // Fast shortens presentation/bot/collect waits most and the human turn to
@@ -117,6 +117,14 @@ function nextDeadline(state,room,now){
   state.turn_seconds=autopilot?AUTOPILOT_SECONDS:human?pace.human:state.phase==='swapping'?pace.swapBot:pace.bot;
   state.turnDueAt=now+(state.phase==='collecting'?pace.collect:state.phase==='round_end'?pace.roundEnd:state.turn_seconds*1000);
 }
+// Batch 9 progression: who actually started this match, seat by seat, kept
+// in the secret document so a player who leaves mid-match still settles at
+// the finish. Recorded after every seat shuffle at every match start, and
+// the previous match's per-player progression is cleared with it.
+function recordParticipants(r,secret){
+  secret.matchParticipants=r.players.map(p=>({uid:p.uid,index:p.index}));
+  delete r.progressionByUid;
+}
 // Rematch: a finished room stays for REMATCH_MS while remaining humans vote.
 // All remaining humans voting yes starts immediately; at the deadline silent
 // seats are pruned to bots and the voters start. Nobody is forced in: leaving
@@ -136,6 +144,7 @@ function startRematch(r,secret,state,now){
   const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i)?.name||['سالم','عمر','خالد','علي'][i]);
   const next=engine.start(names,r.target,r.difficulty);next.swap_preview={};gate(next,'reveal',paceOf(r).reveal,now);
   r.status='playing';r.chat=[];r.chatCooldown={};delete r.rematchVotes;delete r.rematchUntil;
+  recordParticipants(r,secret);
   return next;
 }
 // Catch up on scheduled deadlines after a disconnect or a throttled tab:
@@ -191,6 +200,8 @@ function reply(room,state,uid,now){
   if(state?.phase==='round_end'&&state.winner<0){view.ready_seats=readySeats(state,room);delete view.readyUids;}
   const out={room:{...publicRoom(room),chat:(room.chat||[]).filter(message=>!message.bot||now-message.at<=10000)},view,serverTime:now};
   if(room.status==='finished'){
+    // Only the seat owner's own progression, never the whole map.
+    if(room.progressionByUid?.[uid])view.progression={...room.progressionByUid[uid]};
     out.room.rematchVotes=[...(room.rematchVotes||[])];
     out.room.rematchUntil=room.rematchUntil||0;
     out.room.rematchOpen=now<(room.rematchUntil||0);
@@ -268,21 +279,81 @@ function createService(db, clock=Date.now, notifications, options={}){
       // Rewards are awarded here, once: this branch only runs on the
       // playing->finished transition, later saves see status finished.
       r.status='finished';r.expiresAt=stamp(now+HOUR);r.rematchVotes=[];r.rematchUntil=now+REMATCH_MS;
+      // Everyone who started the match settles here, including a player who
+      // left mid-match (their seat was bot-played to the end). Matches that
+      // started before batch 9 have no recorded participants and fall back
+      // to the seated players, exactly the old behavior.
+      const seen=new Set(),seenSeats=new Set(),participants=[];
+      for(const entry of Array.isArray(secret.matchParticipants)?secret.matchParticipants:[]){
+        if(!id(entry?.uid)||!Number.isInteger(entry.index)||entry.index<0||entry.index>3||seen.has(entry.uid)||seenSeats.has(entry.index))continue;
+        seen.add(entry.uid);seenSeats.add(entry.index);participants.push({uid:entry.uid,index:entry.index});
+      }
+      if(!participants.length)for(const p of r.players)participants.push({uid:p.uid,index:p.index});
+      const seated=new Map(r.players.map(p=>[p.uid,p]));
+      const docs=await tx.getAll(...participants.map(p=>ref(`users/${p.uid}`)));
+      const accounts=await Promise.all(docs.map(doc=>economy(tx,db,doc.id,doc.data()||{})));
+      const eligible=participants.map((p,i)=>({p,doc:docs[i],account:accounts[i]}))
+        .filter(x=>x.doc.exists&&!x.doc.data().deleting);
+      // Rated only with at least two human participants; a solo match
+      // against bots never moves rating. Placement is by final score among
+      // the human participants, ties sharing the average placement.
+      const rated=eligible.length>=2,day=libyaDay(now);
+      const groupKey=rated?hash(eligible.map(x=>x.p.uid).sort().join(':')):'';
+      const scores=eligible.map(x=>Number.isFinite(state.scores?.[x.p.index])?state.scores[x.p.index]:0);
+      const ratings=eligible.map(x=>x.account.value.rating);
+      const placements=scores.map(score=>{
+        const above=scores.filter(other=>other>score).length,tied=scores.filter(other=>other===score).length;
+        return above+(tied+1)/2;
+      });
+      const progressionByUid={};
+      for(let i=0;i<eligible.length;i++){
+        const {p,doc,account}=eligible[i],e=account.value,current=seated.get(p.uid);
+        // Leaving mid-match counts as a loss for wins/streak even if the
+        // abandoned seat goes on to win; rating still follows the final
+        // placement. Seated players keep the exact old points/gold rules.
+        const won=!!current&&p.index===state.winner;
+        const xp=current?(won?10:2):0;
+        const gold=current&&r.players.length>=2&&current.status==='connected'?(won?20:5):0;
+        e.games+=1;e.wins+=won?1:0;e.points+=xp;e.gold+=gold;
+        e.winStreak=won?Math.min(100000,e.winStreak+1):0;
+        e.bestWinStreak=Math.max(e.bestWinStreak,e.winStreak);
+        e.bestScore=Math.min(100000,Math.max(e.bestScore,scores[i]));
+        let ratingDelta=0;
+        if(rated){
+          const n=eligible.length,placement=placements[i];
+          const actual=(n-placement)/(n-1);
+          const others=ratings.filter((_,j)=>j!==i);
+          const expected=1/(1+10**((others.reduce((a,b)=>a+b,0)/others.length-e.rating)/400));
+          // Anti-farm: the same group on the same Libya day decays
+          // 1, .5, .25, 0; a different group resets to full weight.
+          const repeats=e.lastRatedKey===groupKey&&e.lastRatedDay===day?e.lastRatedCount:0;
+          const factor=[1,.5,.25,0][Math.min(repeats,3)];
+          ratingDelta=Math.round((n===2?24:32)*(actual-expected)*factor);
+          // A sole winner/last place always moves at least one point,
+          // unless the anti-farm factor already zeroed the match; ties
+          // are never forced.
+          if(factor>0&&placement===1)ratingDelta=Math.max(1,ratingDelta);
+          if(factor>0&&placement===n)ratingDelta=Math.min(-1,ratingDelta);
+          const before=e.rating;
+          e.rating=Math.min(1800,Math.max(600,before+ratingDelta));
+          ratingDelta=e.rating-before;
+          e.ratedGames+=1;e.lastRatedKey=groupKey;e.lastRatedDay=day;e.lastRatedCount=repeats+1;
+        }
+        progressionByUid[p.uid]={xp,gold,ratingDelta,rating:e.rating,ratingTier:ratingTier(e),
+          winStreak:e.winStreak,bestScore:e.bestScore,rated};
+        saveEconomy(tx,doc.ref,account);
+      }
+      r.progressionByUid=progressionByUid;
       const result=reply(r,state,r.players[0].uid,now);
       result.room.chat=[];
       delete result.room.rematchVotes;delete result.room.rematchUntil;delete result.room.rematchOpen;
-      const players=await tx.getAll(...r.players.map(p=>ref(`users/${p.uid}`)));
-      const accounts=await Promise.all(players.map(doc=>economy(tx,db,doc.id,doc.data()||{})));
-      tx.set(ref(`roomResults/${r._id}`),{memberUids:r.memberUids,room:result.room,view:result.view,expiresAt:r.expiresAt});
+      delete result.view.progression;
+      // participantSeats lets a returning leaver read their own result and
+      // progression after the room itself is deleted; neither map is ever
+      // returned whole (poll adds only the caller's own progression).
+      tx.set(ref(`roomResults/${r._id}`),{memberUids:r.memberUids,room:result.room,view:result.view,
+        progressionByUid,participantSeats:Object.fromEntries(participants.map(p=>[p.uid,p.index])),expiresAt:r.expiresAt});
       tx.set(ref(`rooms/${r._id}`),r);tx.set(ref(`roomSecrets/${r._id}`),{...secret,state:JSON.stringify(state),expiresAt:secretExpiresAt});
-      // Award once in the same transaction as the terminal state; legacy profile points are not trusted.
-      for(let i=0;i<players.length;i++){
-        const doc=players[i],p=r.players[i],account=accounts[i],won=p.index===state.winner;
-        if(!doc.exists||doc.data().deleting)continue;
-        account.value.games+=1;account.value.wins+=won?1:0;account.value.points+=won?10:2;
-        if(r.players.length>=2&&p.status==='connected')account.value.gold+=won?20:5;
-        saveEconomy(tx,doc.ref,account);
-      }
       return;
     }
     if(parts.room)tx.set(ref(`rooms/${r._id}`),r);
@@ -320,7 +391,8 @@ function createService(db, clock=Date.now, notifications, options={}){
       const account=await economy(tx,db,uid,user);
       if(!user.economy)saveEconomy(tx,ref(`users/${uid}`),account);
       return {profile:{...safeProfile(user,now,true),age:user.age||0,showAge:user.showAge===true,
-        profileComplete:completeProfile(user),points:account.value.points,gold:account.value.gold}};
+        profileComplete:completeProfile(user),points:account.value.points,gold:account.value.gold,
+        progress:progressView(account.value,now)}};
     }
     if(op==='profile'){
       keys(d,['name','age','country','gender','avatar','initialize','complete','showAge']);
@@ -351,7 +423,7 @@ function createService(db, clock=Date.now, notifications, options={}){
       tx.set(ref(`searchIds/${searchId}`),{uid,createdAt:stamp(now)});
       tx.set(doc.ref,{...p,...(!doc.exists?{contacts:[]}:{}),economy:account.value},{merge:true});
       for(const legacy of account.legacy)tx.delete(legacy.ref);
-      return {profile:{...safeProfile(p,now,true),age:p.age,showAge:p.showAge,profileComplete:p.profileComplete,points:account.value.points,gold:account.value.gold}};
+      return {profile:{...safeProfile(p,now,true),age:p.age,showAge:p.showAge,profileComplete:p.profileComplete,points:account.value.points,gold:account.value.gold,progress:progressView(account.value,now)}};
     }
     if(op==='publicProfile'){
       keys(d,['uid']);if(!id(d.uid))fail('invalid-argument','معرّف لاعب غير صالح');
@@ -369,10 +441,28 @@ function createService(db, clock=Date.now, notifications, options={}){
         }
       }
       const {points,games,wins}=account.value,seen=presenceView(p,now);
+      const progress=progressView(account.value,now);delete progress.daily;
       // Exact last-seen and the search handle are friend/self data; others
       // only learn online vs offline from status.
       const full=relationship==='self'||relationship==='friends';
-      return {profile:{...safeProfile(p,now,full),...(full?{lastSeenAt:seen.lastSeenAt}:{}),...(d.uid===uid?{age:p.age}:{}),points,games,wins},relationship,requestId};
+      return {profile:{...safeProfile(p,now,full),...(full?{lastSeenAt:seen.lastSeenAt}:{}),...(d.uid===uid?{age:p.age}:{}),points,games,wins,progress},relationship,requestId};
+    }
+    if(op==='claimDaily'){
+      // One gold claim per Libya day. The mutation receipt plus the
+      // transaction make retries and simultaneous claims pay exactly once;
+      // an already-claimed day writes no economy at all.
+      keys(d,[]);
+      const me=await profile(tx,uid);
+      if(!completeProfile(me))fail('failed-precondition','أكمل ملف اللاعب أولًا');
+      const account=await economy(tx,db,uid,me),e=account.value,day=libyaDay(now);
+      if(e.dailyDay>=day&&e.dailyDay!=='')
+        return {claimed:false,alreadyClaimed:true,gold:e.gold,progress:progressView(e,now)};
+      e.dailyStreak=e.dailyDay===previousDay(day)?e.dailyStreak+1:1;
+      e.dailyDay=day;
+      const reward=dailyReward(e.dailyStreak);
+      e.gold+=reward;
+      saveEconomy(tx,ref(`users/${uid}`),account);
+      return {claimed:true,reward,gold:account.value.gold,progress:progressView(account.value,now)};
     }
     if(['store','buyItem','equipItem'].includes(op)){
       keys(d,op==='store'?[]:op==='equipItem'?['itemId','slot']:['itemId']);const p=await profile(tx,uid);
@@ -626,7 +716,7 @@ function createService(db, clock=Date.now, notifications, options={}){
           r.botSeats=[];shuffleSeats(r);
           const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i).name);
           state=engine.start(names,r.target,r.difficulty);state.swap_preview={};gate(state,'reveal',paceOf(r).reveal,now);
-          r.status='playing';
+          r.status='playing';recordParticipants(r,secret);
         }
         const secretDue=state!==null||!secret.expiresAt||secret.expiresAt.toMillis()-now<HOUR;
         await saveRoom(tx,r,secret,state,now,{room:true,secret:secretDue});
@@ -745,8 +835,11 @@ function createService(db, clock=Date.now, notifications, options={}){
         if(op==='leave')return {status:'left'};
         const result=(pollDocs?.[2]??await tx.get(ref(`roomResults/${d.roomId}`))).data();
         const player=result?.room?.players?.find(player=>player.uid===uid);
-        if(!player||!result.expiresAt||result.expiresAt.toMillis()<=now)fail('not-found','الغرفة غير موجودة');
-        return {room:result.room,view:{...result.view,seat:player.index},serverTime:now};
+        const own=result?.progressionByUid?.[uid];
+        if((!player&&!own)||!result.expiresAt||result.expiresAt.toMillis()<=now)fail('not-found','الغرفة غير موجودة');
+        const view={...result.view,seat:player?.index??result.participantSeats?.[uid]??result.view.seat};
+        if(own)view.progression={...own};else delete view.progression;
+        return {room:result.room,view,serverTime:now};
       }
       let [r,secret,state]=entry;
       // Poll snapshots are shared from cache; never mutate their objects.
@@ -862,7 +955,7 @@ function createService(db, clock=Date.now, notifications, options={}){
         shuffleSeats(r);
         const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i)?.name||['سالم','عمر','خالد','علي'][i]);
         state=engine.start(names,r.target,r.difficulty);state.swap_preview={};gate(state,'reveal',paceOf(r).reveal,now);
-        r.status='playing';changed=true;roomChanged=true;stateChanged=true;
+        r.status='playing';recordParticipants(r,secret);changed=true;roomChanged=true;stateChanged=true;
       }
       // advance() mutates the game state, and bot reactions also append to
       // room.chat; only the latter needs the rooms document written.
@@ -880,7 +973,7 @@ function createService(db, clock=Date.now, notifications, options={}){
         if(uid!==r.hostId)fail('permission-denied','المضيف فقط يبدأ المباراة');if(r.status!=='waiting')fail('failed-precondition','بدأت المباراة بالفعل');
         if([0,1,2,3].some(i=>!r.players.some(p=>p.index===i)&&!(r.botSeats||[]).includes(i)))fail('failed-precondition','انتظر اكتمال اللاعبين أو استكمل المقاعد ببوتات أولًا');
         shuffleSeats(r);
-        const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i)?.name||['سالم','عمر','خالد','علي'][i]);state=engine.start(names,r.target,r.difficulty);state.swap_preview={};gate(state,'reveal',paceOf(r).reveal,now);r.status='playing';changed=true;roomChanged=true;stateChanged=true;
+        const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i)?.name||['سالم','عمر','خالد','علي'][i]);state=engine.start(names,r.target,r.difficulty);state.swap_preview={};gate(state,'reveal',paceOf(r).reveal,now);r.status='playing';recordParticipants(r,secret);changed=true;roomChanged=true;stateChanged=true;
       }else if(op==='move'){
         if(!state||r.status!=='playing'||state.presentation||!Number.isInteger(d.expectedRevision)||d.expectedRevision!==state.revision||now>=state.turnDueAt)fail('failed-precondition','تغيّر الدور؛ انتظر تحديث الطاولة');
         const p=r.players.find(p=>p.uid===uid).index,before=[...state.exposed];if(!engine.act(state,p,d.action,d.value))fail('invalid-argument','هذه الحركة غير مسموحة في دورك');
@@ -956,8 +1049,10 @@ function createService(db, clock=Date.now, notifications, options={}){
       const board=await db.collection('users').orderBy('economy.points','desc').limit(40).get();
       const items=board.docs.map(doc=>({uid:doc.id,p:doc.data()||{}}))
         .filter(({p})=>!p.deleting&&p.economy&&completeProfile(p)).slice(0,20)
-        .map(({uid,p})=>({uid,name:p.name,avatar:p.avatar,country:p.country||'',...cosmetics(p),
-          points:Math.max(0,Number(p.economy.points)||0),wins:Math.max(0,Number(p.economy.wins)||0),games:Math.max(0,Number(p.economy.games)||0)}));
+        .map(({uid,p})=>{const progress=progressView(p.economy,now);
+          return {uid,name:p.name,avatar:p.avatar,country:p.country||'',...cosmetics(p),
+          points:Math.max(0,Number(p.economy.points)||0),wins:progress.wins,games:progress.games,
+          rating:progress.rating,ratingTier:progress.ratingTier,ratedGames:progress.ratedGames};});
       leaderboardCache={until:now+60000,items,updatedAt:now};
       return {items,updatedAt:now};
     }
@@ -1021,4 +1116,4 @@ async function removeExpired(db,ref,cutoff){
     return true;
   });
 }
-module.exports={createService,VERSION,UPGRADE_MESSAGE,AUTOPILOT_SECONDS,ONLINE_MS,presenceView,advance,reply,removeExpired,publicRoom,PACE,paceOf};
+module.exports={createService,VERSION,UPGRADE_MESSAGE,AUTOPILOT_SECONDS,ONLINE_MS,presenceView,advance,reply,removeExpired,publicRoom,PACE,paceOf,progressView};
