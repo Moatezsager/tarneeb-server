@@ -49,6 +49,11 @@ function presenceView(p={},now=Date.now()){
 // Everyone else gets name/avatar/country/status (online or offline) only.
 function safeProfile(p,now=Date.now(),full=false){return {uid:p.uid,name:p.name,...(full?{searchId:p.searchId}:{}),country:p.country,gender:p.gender,avatar:p.avatar,...cosmetics(p),points:p.points||0,...(p.showAge===true&&Number.isInteger(p.age)&&p.age>=1&&p.age<=120?{age:p.age}:{}),status:presenceView(p,now).status};}
 function player(p,index){return {uid:p.uid,name:p.name,avatar:p.avatar,...cosmetics(p),country:p.country,index,status:'connected'};}
+// Personal block list lives on the owner's profile document (like contacts),
+// so checks reuse profile reads that already happen; it is never serialized
+// into any profile/room view, only returned by the owner's blockedList op.
+const blockedIds=p=>(Array.isArray(p?.blocked)?p.blocked:[]).map(b=>typeof b==='string'?b:b?.uid).filter(Boolean);
+const hasBlocked=(p,other)=>blockedIds(p).includes(other);
 // joinable/full count humans only: a waiting room filled with bots still
 // accepts a human who replaces a bot seat, exactly as joinRoom allows.
 function publicRoom(r){const {secret,gameState,chatCooldown,chat,botReaction,memberUids,kickedUids,rematchVotes,rematchUntil,...data}=r;const humans=(r.players||[]).length;return {...data,full:humans>=4,joinable:r.status==='waiting'&&humans<4,createdAt:r.createdAt.toMillis(),updatedAt:r.updatedAt.toMillis(),expiresAt:r.expiresAt.toMillis()};}
@@ -247,6 +252,7 @@ function createService(db, clock=Date.now, notifications){
       let relationship='self',requestId;
       if(d.uid!==uid){
         const own=(await tx.get(ref(`users/${uid}`))).data()||{};
+        if(hasBlocked(own,d.uid)||hasBlocked(p,uid))fail('permission-denied','الملف غير متاح');
         relationship=await hasFriend(tx,db,uid,own,d.uid)?'friends':'none';
         if(relationship==='none'){
           const incomingId=hash(`${d.uid}:${uid}`);
@@ -296,7 +302,9 @@ function createService(db, clock=Date.now, notifications){
       keys(d,['searchId']);const searchId=str(d.searchId,3,32).toUpperCase();if(!/^[A-Z0-9-]+$/.test(searchId))fail('invalid-argument','معرّف غير صالح');
       const reservation=await tx.get(ref(`searchIds/${searchId}`));let userId=reservation.data()?.uid;
       if(!userId){const found=await tx.get(db.collection('users').where('searchId','==',searchId).limit(2));if(found.size!==1)return {profile:null};userId=found.docs[0].id;}
-      if(userId===uid)return {profile:null};const p=await tx.get(ref(`users/${userId}`));return {profile:p.exists&&!p.data().deleting?{...safeProfile(p.data(),now),uid:userId}:null};
+      if(userId===uid)return {profile:null};const [p,own]=await tx.getAll(ref(`users/${userId}`),ref(`users/${uid}`));
+      if(p.exists&&(hasBlocked(own.data()||{},userId)||hasBlocked(p.data(),uid)))return {profile:null};
+      return {profile:p.exists&&!p.data().deleting?{...safeProfile(p.data(),now),uid:userId}:null};
     }
     if(op==='friends'||op==='requests'||op==='invites'){
       keys(d,['cursor']);
@@ -321,6 +329,7 @@ function createService(db, clock=Date.now, notifications){
     if(op==='requestFriend'){
       keys(d,['toUid']);if(!id(d.toUid)||d.toUid===uid)fail('invalid-argument','اختر لاعبًا آخر');
       const [me,to]=await Promise.all([profile(tx,uid),profile(tx,d.toUid)]),reqId=hash(`${uid}:${d.toUid}`);
+      if(hasBlocked(me,d.toUid)||hasBlocked(to,uid))fail('permission-denied','لا يمكنك إرسال طلب لهذا اللاعب');
       if(await hasFriend(tx,db,uid,me,d.toUid))return {status:'friends'};
       const [req,reverse]=await tx.getAll(ref(`friendRequests/${reqId}`),ref(`friendRequests/${hash(`${d.toUid}:${uid}`)}`));
       if(pendingRequest(reverse,now))fail('already-exists','لديك طلب وارد من هذا اللاعب؛ اقبله من الطلبات');if(pendingRequest(req,now))return {status:'pending'};
@@ -333,6 +342,7 @@ function createService(db, clock=Date.now, notifications){
       if(!q||q.toUid!==uid)fail('permission-denied','الطلب غير متاح');
       if(q.status!=='pending')return {status:q.status};if(q.fromUid===uid||!id(q.fromUid))fail('failed-precondition','طلب غير صالح');if(!q.createdAt?.toMillis||q.createdAt.toMillis()+7*24*HOUR<now||(q.expiresAt&&q.expiresAt.toMillis()<now))fail('failed-precondition','انتهت صلاحية الطلب');
       const [a,b]=await Promise.all([profile(tx,q.fromUid),profile(tx,uid)]);
+      if(d.accept&&(hasBlocked(a,uid)||hasBlocked(b,q.fromUid)))fail('permission-denied','الطلب غير متاح');
       tx.delete(r.ref);
       if(d.accept){
         for(const [own,other] of [[a,b],[b,a]]){
@@ -368,6 +378,31 @@ function createService(db, clock=Date.now, notifications){
       }
       for(const r of requests)if(r.exists)tx.delete(r.ref);notify(d.toUid,{kind:'friends'});return {status:'removed'};
     }
+    if(op==='block'||op==='unblock'||op==='blockedList'){
+      keys(d,op==='blockedList'?[]:['toUid']);
+      const me=await profile(tx,uid);
+      if(op==='blockedList')return {items:(Array.isArray(me.blocked)?me.blocked:[]).map(b=>typeof b==='string'?{uid:b,name:'لاعب',avatar:'avatar_1',at:0}:{uid:b.uid,name:b.name||'لاعب',avatar:b.avatar||'avatar_1',at:b.at||0})};
+      if(!id(d.toUid)||d.toUid===uid)fail('invalid-argument','اختر لاعبًا آخر');
+      const current=Array.isArray(me.blocked)?me.blocked:[];
+      if(op==='unblock'){
+        const next=current.filter(b=>(typeof b==='string'?b:b?.uid)!==d.toUid);
+        if(next.length!==current.length)tx.update(ref(`users/${uid}`),{blocked:next,updatedAt:stamp(now)});
+        return {status:'unblocked'};
+      }
+      if(hasBlocked(me,d.toUid))return {status:'blocked'};
+      if(current.length>=MAX_CONTACTS)fail('resource-exhausted','قائمة الحظر ممتلئة');
+      const to=await profile(tx,d.toUid);
+      tx.update(ref(`users/${uid}`),{blocked:[...current,{uid:d.toUid,name:to.name,avatar:to.avatar,at:now}],updatedAt:stamp(now)});
+      // Blocking also ends the friendship both ways, or the blocked player
+      // would keep friend-only profile fields and invite rights.
+      for(const [own,other] of [[me,to],[to,me]]){
+        const list=own.contacts;
+        if(Array.isArray(list)){
+          if(list.some(friend=>friend.uid===other.uid))tx.update(ref(`users/${own.uid}`),{contacts:list.filter(friend=>friend.uid!==other.uid)});
+        }else tx.delete(ref(`users/${own.uid}/friends/${other.uid}`));
+      }
+      return {status:'blocked'};
+    }
     if(op==='listRooms'){
       keys(d,['cursor']);let q=db.collection('rooms').where('protocolVersion','==',VERSION).where('status','==','waiting').where('isPublic','==',true).orderBy('__name__');if(d.cursor){if(!id(d.cursor))fail('invalid-argument','صفحة غير صالحة');q=q.startAfter(d.cursor);}const rooms=await tx.get(q.limit(20));return {items:rooms.docs.filter(x=>x.data().expiresAt.toMillis()>now).map(x=>publicRoom(x.data())),cursor:rooms.size===20?rooms.docs.at(-1).id:''};
     }
@@ -388,7 +423,8 @@ function createService(db, clock=Date.now, notifications){
       await saveRoom(tx,r,secret,null,now);tx.set(ref(`activeRooms/${uid}`),{roomId});return reply(r,null,uid,now);
     }
     if(op==='invite'){
-      keys(d,['roomId','toUid']);if(!id(d.toUid)||d.toUid===uid)fail('invalid-argument','مستلم غير صالح');const [r]=await roomData(tx,d.roomId),me=await profile(tx,uid);await profile(tx,d.toUid);
+      keys(d,['roomId','toUid']);if(!id(d.toUid)||d.toUid===uid)fail('invalid-argument','مستلم غير صالح');const [r]=await roomData(tx,d.roomId),me=await profile(tx,uid),to=await profile(tx,d.toUid);
+      if(hasBlocked(me,d.toUid)||hasBlocked(to,uid))fail('permission-denied','الدعوة غير متاحة');
       if(!r.memberUids.includes(uid)||r.status!=='waiting'||!await hasFriend(tx,db,uid,me,d.toUid))fail('permission-denied','الدعوة متاحة لأصدقاء أعضاء غرفة الانتظار');
       const inviteId=hash(`${d.roomId}:${uid}:${d.toUid}`);
       const existing=await tx.get(ref(`roomInvites/${inviteId}`));
@@ -409,6 +445,14 @@ function createService(db, clock=Date.now, notifications){
       if(invitation&&!r.memberUids.includes(invitation.fromUid))fail('failed-precondition','غادر صاحب الدعوة الغرفة');
       if(!r.memberUids.includes(uid)){
         if(!completeProfile(me))fail('failed-precondition','أكمل ملف اللاعب أولًا');
+        // A blocked player cannot enter the blocker's room. The joiner's own
+        // list rides on the profile already read; the host's list costs one
+        // extra read, only on a non-member join (rare next to polls).
+        if(r.memberUids.some(member=>hasBlocked(me,member)))fail('permission-denied','لا يمكنك دخول هذه الغرفة');
+        if(r.hostId&&r.hostId!==uid){
+          const host=(await tx.get(ref(`users/${r.hostId}`))).data();
+          if(host&&hasBlocked(host,uid))fail('permission-denied','لا يمكنك دخول هذه الغرفة');
+        }
         if(r.status!=='waiting'||r.players.length>=4)fail('failed-precondition','الغرفة ممتلئة أو بدأت المباراة');
         if(!invitation&&secret.passwordHash){
           // Per-room cooldown after repeated failures, in memory; members
@@ -541,7 +585,7 @@ function createService(db, clock=Date.now, notifications){
     }
     fail('invalid-argument','عملية غير معروفة');
   }
-  const readOps=new Set(['poll','search','friends','requests','invites','listRooms','activeRoom','presence','ownProfile','publicProfile','store','leaderboard']);
+  const readOps=new Set(['poll','search','friends','requests','invites','listRooms','activeRoom','presence','ownProfile','publicProfile','store','leaderboard','blockedList']);
   // Mutations that are safe to repeat without an idempotency receipt, so a
   // client retry after a lost response cannot double-apply them:
   // move is guarded by expectedRevision (a retry fails precondition and the
