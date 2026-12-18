@@ -90,6 +90,21 @@ test('quick match creates a quick room that auto-starts with bots at the deadlin
   assert.ok(started.view.hand.length>0);
 });
 
+test('automatic search skips manual rooms, starts with bots and leaves the host in control',async()=>{
+  const h=harness(['host','solo','other']);
+  const manual=await h.call('host','createRoom',{mode:'FFA',target:61,difficulty:1,isPublic:true,password:''});
+  const search={autoStartOnly:true};
+  const found=await h.call('solo','quickMatch',search);
+  assert.notEqual(found.room._id,manual.room._id);
+  assert.equal(found.room.quickStartAt,h.now()+12000);
+  const joined=await h.call('other','quickMatch',search);
+  assert.equal(joined.room._id,found.room._id);
+  const started=await h.call('solo','fillBots',{roomId:found.room._id,start:true});
+  assert.equal(started.room.status,'playing');
+  assert.equal(started.room.botSeats.length,2);
+  assert.equal((await h.call('host','poll',{roomId:manual.room._id})).room.status,'waiting');
+});
+
 test('quick match joins the fullest suitable room and repeat press resumes it',async()=>{
   const h=harness(['aaa','bbb','ccc','ddd']);
   const first=await h.call('aaa','quickMatch',{});

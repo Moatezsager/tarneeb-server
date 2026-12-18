@@ -1060,7 +1060,8 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       // deadline, so nobody waits alone. Repeat presses return the room
       // the player is already in; the whole match runs in one transaction,
       // so two players pressing together cannot overfill a seat.
-      keys(d,['pace','difficulty','target']);
+      keys(d,['pace','difficulty','target','autoStartOnly']);
+      if(d.autoStartOnly!==undefined&&typeof d.autoStartOnly!=='boolean')fail('invalid-argument','إعدادات مطابقة غير صالحة');
       const pace=d.pace??'normal',difficulty=d.difficulty??1,target=d.target??61;
       if(!['normal','fast'].includes(pace)||![0,1,2].includes(difficulty)||![31,61,101].includes(target))fail('invalid-argument','إعدادات مطابقة غير صالحة');
       const me=await profile(tx,uid);
@@ -1083,6 +1084,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       // secret for the chosen room.
       const page=await tx.get(db.collection('rooms').where('protocolVersion','==',VERSION).where('status','==','waiting').where('isPublic','==',true).orderBy('__name__').limit(20));
       const candidates=page.docs.map(doc=>doc.data()).filter(r=>
+        (!d.autoStartOnly||(r.quickMatch===true&&r.quickStartAt?.toMillis?.()>now))&&
         r.expiresAt.toMillis()>now&&!r.locked&&r.players.length>=1&&r.players.length<4&&
         (r.pace??'normal')===pace&&(r.difficulty??1)===difficulty&&(r.target??61)===target&&
         !(r.kickedUids||[]).includes(uid)&&!r.memberUids.some(member=>hasBlocked(me,member)))
