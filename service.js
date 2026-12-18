@@ -761,7 +761,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
         }
       }
       const {points,games,wins}=account.value,seen=presenceView(p,now);
-      const progress=progressView(account.value,now);delete progress.daily;delete progress.missions;
+      const progress=progressView(account.value,now);delete progress.daily;delete progress.missions;delete progress.missionsBonus;delete progress.resetsAt;
       // Exact last-seen and the search handle are friend/self data; others
       // only learn online vs offline from status.
       const full=relationship==='self'||relationship==='friends';
@@ -1232,7 +1232,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       return reply(r,state,uid,now);
     }
     if(['poll','fillBots','start','move','nextRound','readyRound','leave','rematchVote','kick'].includes(op)){
-      if(op!=='poll')keys(d,op==='move'?['roomId','action','value','expectedRevision']:op==='readyRound'?['roomId','round']:op==='rematchVote'?['roomId','accept']:op==='kick'?['roomId','targetUid']:['roomId']);
+      if(op!=='poll')keys(d,op==='move'?['roomId','action','value','expectedRevision']:op==='readyRound'?['roomId','round']:op==='rematchVote'?['roomId','accept']:op==='kick'?['roomId','targetUid']:op==='fillBots'?['roomId','start']:['roomId']);
       const entry=live?[live.r,live.secret,live.state]
         :await roomData(tx,d.roomId,op==='poll'||op==='leave',pollDocs);
       if(!entry){
@@ -1369,15 +1369,29 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
         if(advanced){stateChanged=true;if(r.botReaction?.at!==reactionAt)roomChanged=true;}
         return advanced;
       };
+      // One shared start path for the manual start key and batch 30's
+      // one-press fill+start, so both shuffle, deal and record identically.
+      const beginMatch=()=>{
+        shuffleSeats(r);
+        const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i)?.name||['سالم','عمر','خالد','علي'][i]);state=engine.start(names,r.target,r.difficulty);state.swap_preview={};gate(state,'reveal',paceOf(r).reveal,now);r.status='playing';recordParticipants(r,secret);changed=true;roomChanged=true;stateChanged=true;
+      };
       if(op==='fillBots'){
-        if(uid!==r.hostId)fail('permission-denied','المضيف فقط يضيف البوتات');if(r.status!=='waiting')fail('failed-precondition','بدأت المباراة بالفعل');
-        const seats=[0,1,2,3].filter(i=>!r.players.some(p=>p.index===i));
-        if(JSON.stringify(seats)!==JSON.stringify(r.botSeats||[])){r.botSeats=seats;changed=true;roomChanged=true;}
+        if(d.start!==undefined&&typeof d.start!=='boolean')fail('invalid-argument','طلب غير صالح');
+        if(uid!==r.hostId)fail('permission-denied','المضيف فقط يضيف البوتات');
+        // Batch 30: fill+start is one atomic press. A retry after a lost
+        // response (client retries the same body) finds the match already
+        // playing and converges to success instead of an error toast over
+        // the table; plain fillBots keeps its old already-started error.
+        if(r.status!=='waiting'&&!(d.start===true&&r.status==='playing'))fail('failed-precondition','بدأت المباراة بالفعل');
+        if(r.status==='waiting'){
+          const seats=[0,1,2,3].filter(i=>!r.players.some(p=>p.index===i));
+          if(JSON.stringify(seats)!==JSON.stringify(r.botSeats||[])){r.botSeats=seats;changed=true;roomChanged=true;}
+          if(d.start===true)beginMatch();
+        }
       }else if(op==='start'){
         if(uid!==r.hostId)fail('permission-denied','المضيف فقط يبدأ المباراة');if(r.status!=='waiting')fail('failed-precondition','بدأت المباراة بالفعل');
         if([0,1,2,3].some(i=>!r.players.some(p=>p.index===i)&&!(r.botSeats||[]).includes(i)))fail('failed-precondition','انتظر اكتمال اللاعبين أو استكمل المقاعد ببوتات أولًا');
-        shuffleSeats(r);
-        const names=Array.from({length:4},(_,i)=>r.players.find(p=>p.index===i)?.name||['سالم','عمر','خالد','علي'][i]);state=engine.start(names,r.target,r.difficulty);state.swap_preview={};gate(state,'reveal',paceOf(r).reveal,now);r.status='playing';recordParticipants(r,secret);changed=true;roomChanged=true;stateChanged=true;
+        beginMatch();
       }else if(op==='move'){
         if(!state||r.status!=='playing'||state.presentation||!Number.isInteger(d.expectedRevision)||d.expectedRevision!==state.revision||now>=state.turnDueAt)fail('failed-precondition','تغيّر الدور؛ انتظر تحديث الطاولة');
         const p=r.players.find(p=>p.uid===uid).index,before=[...state.exposed];if(!engine.act(state,p,d.action,d.value))fail('invalid-argument','هذه الحركة غير مسموحة في دورك');

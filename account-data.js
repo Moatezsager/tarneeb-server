@@ -82,7 +82,7 @@ function normalizeEconomy(raw){
     missionPlay:dayString(e.missionDay)?intIn(e.missionPlay,0,0,1000):0,
     missionRounds:dayString(e.missionDay)?intIn(e.missionRounds,0,0,1000):0,
     missionHuman:dayString(e.missionDay)?intIn(e.missionHuman,0,0,1000):0,
-    missionPaidMask:dayString(e.missionDay)?intIn(e.missionPaidMask,0,0,7):0,
+    missionPaidMask:dayString(e.missionDay)?intIn(e.missionPaidMask,0,0,127):0,
     roundsWon:intIn(e.roundsWon,0,0,1000000),
     flawlessWins:intIn(e.flawlessWins,0,0,100000),
     humanGames:intIn(e.humanGames,0,0,1000000),
@@ -102,6 +102,11 @@ function libyaDay(now=Date.now()){
   return `${parts.year}-${parts.month}-${parts.day}`;
 }
 const previousDay=day=>new Date(Date.parse(`${day}T00:00:00Z`)-86400000).toISOString().slice(0,10);
+// Next Libya midnight as epoch ms, for the gift/missions countdowns.
+// Africa/Tripoli has been fixed at UTC+02 since 2013 (no DST), so the
+// boundary is the Libya day start plus 24h; libyaDay above stays the
+// authority for which day it is.
+const libyaResetAt=(now=Date.now())=>Date.parse(`${libyaDay(now)}T00:00:00Z`)-2*3600000+86400000;
 // Reward for a claim that lands on the given streak day: 10,12,...,22.
 const dailyReward=streak=>10+Math.min(Math.max(streak,1)-1,6)*2;
 
@@ -120,11 +125,20 @@ function ratingTier(economy){
 // settlement, seated players only so join-and-leave farms nothing) and
 // permanent achievements derived from counters already in the economy
 // document, so veterans are backfilled from their existing stats.
+// Batch 30: every mission gained a level 2 (same counter, higher target,
+// smaller reward) plus a small all-complete bonus. Level 1 is untouched,
+// so today's progress and already-paid bits keep their exact meaning;
+// level 2 pays bits 3-5 and the bonus bit 6 of the same paid mask, in
+// the same single economy write. Economy: level 1 max 18 gold/day as
+// before; level 2 adds at most 3+4+5 and the bonus 4, and only on a day
+// with 2+ finished matches, 4 round wins and 2 human matches, so the
+// heavy-day ceiling is 34 while a normal day stays near the old 18.
 const MISSIONS=[
-  {id:'play',field:'missionPlay',title:'طاولة اليوم',desc:'العب مباراة كاملة حتى النهاية',target:1,reward:4},
-  {id:'rounds',field:'missionRounds',title:'جولتين في الجيب',desc:'كن صاحب أعلى نتيجة في جولتين',target:2,reward:6},
-  {id:'human',field:'missionHuman',title:'رفقة الطاولة',desc:'العب مباراة مع لاعب بشري آخر',target:1,reward:8},
+  {id:'play',field:'missionPlay',title:'طاولة اليوم',desc:'العب مباراة كاملة حتى النهاية',target:1,reward:4,target2:2,reward2:3},
+  {id:'rounds',field:'missionRounds',title:'جولتين في الجيب',desc:'كن صاحب أعلى نتيجة في جولتين',target:2,reward:6,target2:4,reward2:4},
+  {id:'human',field:'missionHuman',title:'رفقة الطاولة',desc:'العب مباراة مع لاعب بشري آخر',target:1,reward:8,target2:2,reward2:5},
 ];
+const MISSION_BONUS=4;
 const ACHIEVEMENTS=[
   {id:'first_table',title:'أول طاولة',desc:'العب أول مباراة كاملة',metric:e=>e.games,target:1},
   {id:'first_win',title:'أول فوز',desc:'اربح أول مباراة',metric:e=>e.wins,target:1},
@@ -147,9 +161,15 @@ function achievementMask(economy){
 function missionsView(economy,now=Date.now()){
   const e=normalizeEconomy(economy),day=libyaDay(now),fresh=e.missionDay===day;
   return MISSIONS.map((m,i)=>{
-    const progress=fresh?Math.min(e[m.field],m.target):0;
+    const count=fresh?e[m.field]:0;
+    const progress=Math.min(count,m.target);
+    // Level-1 fields keep their batch-12 meaning for older clients; the
+    // level-2 fields ride alongside for the batch-30 sheet.
     return {id:m.id,title:m.title,desc:m.desc,progress,target:m.target,reward:m.reward,
-      done:progress>=m.target,paid:fresh&&Boolean(e.missionPaidMask&(1<<i))};
+      done:progress>=m.target,paid:fresh&&Boolean(e.missionPaidMask&(1<<i)),
+      count:Math.min(count,m.target2),target2:m.target2,reward2:m.reward2,
+      done2:count>=m.target2,paid2:fresh&&Boolean(e.missionPaidMask&(1<<(i+3))),
+      level:count>=m.target2?3:count>=m.target?2:1};
   });
 }
 function achievementsView(economy){
@@ -175,9 +195,17 @@ function applyMatchProgress(e,ctx,beforeMask){
     MISSIONS.forEach((m,i)=>{
       if(e[m.field]>=m.target&&!(e.missionPaidMask&(1<<i))){
         e.missionPaidMask|=1<<i;e.gold+=m.reward;missionGold+=m.reward;
-        completed.push({id:m.id,title:m.title,reward:m.reward});
+        completed.push({id:m.id,title:m.title,reward:m.reward,level:1});
+      }
+      if(e[m.field]>=m.target2&&!(e.missionPaidMask&(1<<(i+3)))){
+        e.missionPaidMask|=1<<(i+3);e.gold+=m.reward2;missionGold+=m.reward2;
+        completed.push({id:m.id,title:m.title,reward:m.reward2,level:2});
       }
     });
+    if((e.missionPaidMask&7)===7&&!(e.missionPaidMask&64)){
+      e.missionPaidMask|=64;e.gold+=MISSION_BONUS;missionGold+=MISSION_BONUS;
+      completed.push({id:'all',title:'إكمال الكل',reward:MISSION_BONUS,level:1});
+    }
     e.roundsWon+=Math.max(0,Math.trunc(ctx.roundsWon)||0);
     if(ctx.won&&ctx.flawless)e.flawlessWins+=1;
     if(ctx.human)e.humanGames+=1;
@@ -203,8 +231,13 @@ function progressView(account,now=Date.now()){
     winRate:e.games?Math.round(Math.min(1,e.wins/e.games)*10000)/10000:0,
     rating:e.rating,ratingTier:ratingTier(e),ratedGames:e.ratedGames,
     winStreak:e.winStreak,bestWinStreak:e.bestWinStreak,bestScore:e.bestScore,
-    daily:{available:!claimed,streak:claimed?e.dailyStreak:nextStreak,reward:dailyReward(nextStreak),day},
+    daily:{available:!claimed,streak:claimed?e.dailyStreak:nextStreak,reward:dailyReward(nextStreak),day,
+      resetsAt:libyaResetAt(now)},
     missions:missionsView(e,now),
+    missionsBonus:{reward:MISSION_BONUS,
+      done:e.missionDay===day&&(e.missionPaidMask&7)===7,
+      paid:e.missionDay===day&&Boolean(e.missionPaidMask&64)},
+    resetsAt:libyaResetAt(now),
     achievements:achievementsView(e),
   };
 }
@@ -250,5 +283,5 @@ async function hasFriend(tx, db, uid, user, other) {
 }
 
 module.exports = {economy, saveEconomy, contacts, saveContacts, hasFriend, MAX_CONTACTS,
-  normalizeEconomy, progressView, historyView, HISTORY_MAX, ratingTier, libyaDay, previousDay, dailyReward,
-  MISSIONS, ACHIEVEMENTS, achievementMask, missionsView, achievementsView, applyMatchProgress};
+  normalizeEconomy, progressView, historyView, HISTORY_MAX, ratingTier, libyaDay, previousDay, libyaResetAt, dailyReward,
+  MISSIONS, MISSION_BONUS, ACHIEVEMENTS, achievementMask, missionsView, achievementsView, applyMatchProgress};

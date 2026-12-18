@@ -150,13 +150,15 @@ test('missions: solo play pays once, rounds mission needs two top rounds, no dou
   assert.deepEqual(own.profile.progress.missions.map(m=>[m.id,m.progress,m.done,m.paid]),
     [['play',1,true,true],['rounds',2,true,true],['human',0,false,false]]);
   assert.equal(own.profile.progress.achievements.unlocked,4);
-  // Second match same Libya day: progress grows, gold does not repeat.
+  // Second match same Libya day (batch 30): level 1 never repeats, but
+  // level 2 lands -- play 2 matches (+3) and 4+ top rounds (+4).
   await h.call('host','leave',{roomId});
   roomId=await startedRoom(h,['host']);
   done=await finishWithRounds(h,roomId,'host',{host:64},'host',[{host:20},{host:24}]);
-  assert.equal(done.view.progression.missionGold,0);
-  assert.deepEqual(done.view.progression.missionsCompleted,[]);
-  assert.equal(economyOf(h,'host').gold,10);
+  assert.equal(done.view.progression.missionGold,7);
+  assert.deepEqual(done.view.progression.missionsCompleted.map(m=>[m.id,m.level]),
+    [['play',2],['rounds',2]]);
+  assert.equal(economyOf(h,'host').gold,17);
   assert.equal(economyOf(h,'host').missionPlay,2);
 });
 
@@ -181,15 +183,16 @@ test('human and friend missions/counters; public profile hides missions, shows a
   const roomId=await startedRoom(h,['host','guest']);
   const done=await finishWithRounds(h,roomId,'host',{host:64,guest:40},'host',
     [{host:20,guest:5},{guest:18,host:4},{host:22,guest:6}]);
-  assert.deepEqual(done.view.progression.missionsCompleted.map(m=>m.id),['play','rounds','human']);
-  assert.equal(done.view.progression.missionGold,18);
+  assert.deepEqual(done.view.progression.missionsCompleted.map(m=>m.id),['play','rounds','human','all']);
+  assert.equal(done.view.progression.missionGold,22,'18 level-1 missions + 4 all-complete bonus');
   const host=economyOf(h,'host'),guest=economyOf(h,'guest');
-  assert.equal(host.gold,38,'20 match + 18 missions');
+  assert.equal(host.gold,42,'20 match + 22 missions');
   assert.equal(guest.gold,17,'5 match + play/human missions; one top round is not two');
   assert.deepEqual([host.humanGames,host.friendGames,guest.humanGames,guest.friendGames],[1,1,1,0]);
   assert.ok(done.view.progression.achievementsUnlocked.some(a=>a.id==='friend1'));
   const pub=await h.call('guest','publicProfile',{uid:'host'});
   assert.equal('missions' in pub.profile.progress,false,'missions are private');
+  assert.equal('missionsBonus' in pub.profile.progress,false,'mission bonus is private');
   assert.equal('daily' in pub.profile.progress,false);
   assert.ok(pub.profile.progress.achievements.unlocked>=4,'achievements are public prestige');
 });

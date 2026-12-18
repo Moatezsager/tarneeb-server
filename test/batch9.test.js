@@ -152,11 +152,11 @@ test('progressView tiers, win rate and next-claim daily amount',()=>{
   assert.equal(tier(1249,5),'بلاتيني');assert.equal(tier(1250,5),'ماسي');
   const view=progressView({games:3,wins:1,rating:1012,ratedGames:1,winStreak:1,bestWinStreak:2,bestScore:61},NOON);
   assert.equal(view.winRate,0.3333);assert.equal(view.ratingTier,'غير مصنّف بعد');
-  assert.deepEqual(view.daily,{available:true,streak:1,reward:10,day:'2026-12-17'});
+  assert.deepEqual(view.daily,{available:true,streak:1,reward:10,day:'2026-12-17',resetsAt:Date.UTC(2026,11,17,22,0,0)});
   assert.equal(view.missions.length,3);assert.equal(view.achievements.total,12);
   // Already claimed today: reward is tomorrow's amount, streak is current.
   const claimed=progressView({dailyDay:'2026-12-17',dailyStreak:3},NOON);
-  assert.deepEqual(claimed.daily,{available:false,streak:3,reward:16,day:'2026-12-17'});
+  assert.deepEqual(claimed.daily,{available:false,streak:3,reward:16,day:'2026-12-17',resetsAt:Date.UTC(2026,11,17,22,0,0)});
   // Account wrapper form is accepted too.
   assert.equal(progressView({value:{games:2,wins:2}},NOON).winRate,1);
 });
@@ -389,10 +389,10 @@ test('claimDaily follows the Libya day boundary and streak chain',async()=>{
   assert.equal(libyaDay(h.now()),'2026-12-18');
   setEconomy(h,'ana',{gold:5,dailyDay:'2026-12-17',dailyStreak:3});
   const own=await h.call('ana','ownProfile');
-  assert.deepEqual(own.profile.progress.daily,{available:true,streak:4,reward:16,day:'2026-12-18'});
+  assert.deepEqual(own.profile.progress.daily,{available:true,streak:4,reward:16,day:'2026-12-18',resetsAt:Date.UTC(2026,11,18,22,0,0)});
   const claimed=await h.call('ana','claimDaily');
   assert.deepEqual([claimed.claimed,claimed.reward,claimed.gold],[true,16,21]);
-  assert.deepEqual(claimed.progress.daily,{available:false,streak:4,reward:18,day:'2026-12-18'});
+  assert.deepEqual(claimed.progress.daily,{available:false,streak:4,reward:18,day:'2026-12-18',resetsAt:Date.UTC(2026,11,18,22,0,0)});
   assert.deepEqual([economyOf(h,'ana').dailyDay,economyOf(h,'ana').dailyStreak],['2026-12-18',4]);
   const again=await h.call('ana','claimDaily');
   assert.deepEqual([again.claimed,again.alreadyClaimed,again.gold],[false,true,21]);
