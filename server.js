@@ -1,4 +1,10 @@
 'use strict';
+// A stray background rejection (maintenance, quota, notifications) must
+// never kill the room server: on Render Free a dead process turns every
+// wake-up into a 503 and room creation fails for everyone. Log and stay up.
+process.on('unhandledRejection',error=>{
+  console.error(JSON.stringify({event:'unhandled_rejection',code:String(error?.code||error?.message||'unknown').slice(0,80)}));
+});
 const {initializeApp,applicationDefault}=require('firebase-admin/app');
 const {getAuth}=require('firebase-admin/auth');
 const {getFirestore}=require('firebase-admin/firestore');
