@@ -598,8 +598,12 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       const nameByUid=new Map(eligible.map(x=>[x.p.uid,x.doc.data().name]));
       const seats=[0,1,2,3].map(seat=>{
         const uid=participantBySeat.get(seat)||'';
-        return {uid,name:r.players.find(p=>p.index===seat)?.name||nameByUid.get(uid)
+        const roomPlayer=r.players.find(p=>p.index===seat);
+        const profile=eligible.find(x=>x.p.uid===uid)?.doc.data();
+        return {uid,name:roomPlayer?.name||nameByUid.get(uid)
           ||state.names?.[seat]||'لاعب',human:uid!=='',
+          avatar:profile?.avatar||roomPlayer?.avatar||'avatar_1',
+          frame:cosmetics(profile||roomPlayer||{}).frame,effect:cosmetics(profile||roomPlayer||{}).effect,
           score:Number.isFinite(state.scores?.[seat])?Math.trunc(state.scores[seat]):0};
       });
       const progressionByUid={};
@@ -880,17 +884,18 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
         const x=doc.data();
         return outgoing
           ?{_id:doc.id,toUid:x.toUid,toName:x.toName||'لاعب',toAvatar:x.toAvatar||'avatar_1',
-            toCountry:x.toCountry||'',createdAt:x.createdAt?.toMillis()||0,expiresAt:x.expiresAt?.toMillis()||0}
+            toCountry:x.toCountry||'',toFrame:validCosmetic(x.toFrame||x.frame,'frame'),toEffect:validCosmetic(x.toEffect||x.effect,'effect'),createdAt:x.createdAt?.toMillis()||0,expiresAt:x.expiresAt?.toMillis()||0}
           :{_id:doc.id,fromUid:x.fromUid,fromName:x.fromName||'لاعب',fromAvatar:x.fromAvatar||'avatar_1',
-            fromCountry:x.fromCountry||'',fromSearchId:x.fromSearchId||'',
+            fromCountry:x.fromCountry||'',fromFrame:validCosmetic(x.fromFrame||x.frame,'frame'),fromEffect:validCosmetic(x.fromEffect||x.effect,'effect'),fromSearchId:x.fromSearchId||'',
             createdAt:x.createdAt?.toMillis()||0,expiresAt:x.expiresAt?.toMillis()||0};
       };
       const inviteItem=(doc,outgoing)=>{
         const x=doc.data();
         return outgoing
           ?{_id:doc.id,toUid:x.toUid,toName:x.toName||'لاعب',toAvatar:x.toAvatar||'avatar_1',
-            roomId:x.roomId,roomCode:x.roomCode,createdAt:x.createdAt?.toMillis()||0,expiresAt:x.expiresAt?.toMillis()||0}
+            roomId:x.roomId,roomCode:x.roomCode,toFrame:validCosmetic(x.toFrame||x.frame,'frame'),toEffect:validCosmetic(x.toEffect||x.effect,'effect'),createdAt:x.createdAt?.toMillis()||0,expiresAt:x.expiresAt?.toMillis()||0}
           :{_id:doc.id,fromUid:x.fromUid,fromName:x.fromName||'لاعب',fromAvatar:x.fromAvatar||'avatar_1',
+            fromFrame:validCosmetic(x.fromFrame||x.frame,'frame'),fromEffect:validCosmetic(x.fromEffect||x.effect,'effect'),
             roomId:x.roomId,roomCode:x.roomCode,createdAt:x.createdAt?.toMillis()||0,expiresAt:x.expiresAt?.toMillis()||0};
       };
       const requestsInDocs=await tx.get(db.collection('friendRequests').where('toUid','==',uid).where('status','==','pending').orderBy('__name__').limit(30));
@@ -918,7 +923,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       const [req,reverse]=await tx.getAll(ref(`friendRequests/${reqId}`),ref(`friendRequests/${hash(`${d.toUid}:${uid}`)}`));
       if(pendingRequest(reverse,now))fail('already-exists','لديك طلب وارد من هذا اللاعب؛ اقبله من الطلبات');if(pendingRequest(req,now))return {status:'pending'};
       if(req.exists&&now-req.data().createdAt.toMillis()<60000)fail('resource-exhausted','انتظر قليلًا قبل إعادة إرسال الطلب');
-      tx.set(ref(`friendRequests/${reqId}`),{fromUid:uid,toUid:d.toUid,fromName:me.name,fromAvatar:me.avatar,fromSearchId:me.searchId,fromCountry:me.country,toName:to.name,toAvatar:to.avatar,toCountry:to.country,status:'pending',createdAt:stamp(now),expiresAt:stamp(now+7*24*HOUR)});
+      tx.set(ref(`friendRequests/${reqId}`),{fromUid:uid,toUid:d.toUid,fromName:me.name,fromAvatar:me.avatar,fromSearchId:me.searchId,fromCountry:me.country,fromFrame:cosmetics(me).frame,fromEffect:cosmetics(me).effect,toName:to.name,toAvatar:to.avatar,toCountry:to.country,toFrame:cosmetics(to).frame,toEffect:cosmetics(to).effect,status:'pending',createdAt:stamp(now),expiresAt:stamp(now+7*24*HOUR)});
       notify(d.toUid,{kind:'requests',name:me.name});return {status:'pending'};
     }
     if(op==='answerFriend'){
@@ -930,7 +935,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       tx.delete(r.ref);
       if(d.accept){
         for(const [own,other] of [[a,b],[b,a]]){
-          const entry={uid:other.uid,name:other.name,avatar:other.avatar,searchId:other.searchId||'',country:other.country||'',createdAt:now};
+          const entry={uid:other.uid,name:other.name,avatar:other.avatar,...cosmetics(other),searchId:other.searchId||'',country:other.country||'',createdAt:now};
           if(Array.isArray(own.contacts)){
             const items=own.contacts.filter(friend=>friend.uid!==other.uid);
             if(items.length>=MAX_CONTACTS)fail('resource-exhausted','قائمة الأصدقاء ممتلئة');
@@ -965,7 +970,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
     if(op==='block'||op==='unblock'||op==='blockedList'){
       keys(d,op==='blockedList'?[]:['toUid']);
       const me=await profile(tx,uid);
-      if(op==='blockedList')return {items:(Array.isArray(me.blocked)?me.blocked:[]).map(b=>typeof b==='string'?{uid:b,name:'لاعب',avatar:'avatar_1',at:0}:{uid:b.uid,name:b.name||'لاعب',avatar:b.avatar||'avatar_1',at:b.at||0})};
+      if(op==='blockedList')return {items:(Array.isArray(me.blocked)?me.blocked:[]).map(b=>typeof b==='string'?{uid:b,name:'لاعب',avatar:'avatar_1',frame:'',effect:'',at:0}:{uid:b.uid,name:b.name||'لاعب',avatar:b.avatar||'avatar_1',frame:validCosmetic(b.frame,'frame'),effect:validCosmetic(b.effect,'effect'),at:b.at||0})};
       if(!id(d.toUid)||d.toUid===uid)fail('invalid-argument','اختر لاعبًا آخر');
       const current=Array.isArray(me.blocked)?me.blocked:[];
       if(op==='unblock'){
@@ -979,7 +984,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       // Blocking also ends the friendship both ways, or the blocked player
       // would keep friend-only profile fields and invite rights. One update
       // per document: never write the same doc twice in a transaction.
-      const ownUpdate={blocked:[...current,{uid:d.toUid,name:to.name,avatar:to.avatar,at:now}],updatedAt:stamp(now)};
+      const ownUpdate={blocked:[...current,{uid:d.toUid,name:to.name,avatar:to.avatar,frame:cosmetics(to).frame,effect:cosmetics(to).effect,at:now}],updatedAt:stamp(now)};
       if(Array.isArray(me.contacts)&&me.contacts.some(friend=>friend.uid===d.toUid))
         ownUpdate.contacts=me.contacts.filter(friend=>friend.uid!==d.toUid);
       tx.update(ref(`users/${uid}`),ownUpdate);
@@ -1134,7 +1139,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       const inviteId=hash(`${d.roomId}:${uid}:${d.toUid}`);
       const existing=await tx.get(ref(`roomInvites/${inviteId}`));
       if(existing.data()?.status==='pending'&&existing.data().expiresAt?.toMillis()>now)return {status:'pending'};
-      tx.set(existing.ref,{fromUid:uid,toUid:d.toUid,fromName:me.name,fromAvatar:me.avatar,toName:to.name,toAvatar:to.avatar,roomId:d.roomId,roomCode:r.code,status:'pending',createdAt:stamp(now),expiresAt:stamp(now+10*60000)});
+      tx.set(existing.ref,{fromUid:uid,toUid:d.toUid,fromName:me.name,fromAvatar:me.avatar,fromFrame:cosmetics(me).frame,fromEffect:cosmetics(me).effect,toName:to.name,toAvatar:to.avatar,toFrame:cosmetics(to).frame,toEffect:cosmetics(to).effect,roomId:d.roomId,roomCode:r.code,status:'pending',createdAt:stamp(now),expiresAt:stamp(now+10*60000)});
       notify(d.toUid,{kind:'invites',name:me.name});return {status:'pending'};
     }
     if(op==='cancelInvite'){

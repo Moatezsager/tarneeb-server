@@ -25,7 +25,10 @@ function normalizeHistoryPlayer(raw){
   const uid=typeof raw.uid==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(raw.uid)?raw.uid:'';
   // A bot never carries a uid, and a human without a valid uid is not one.
   const human=raw.human===true&&uid!=='';
+  const cleanCosmetic=value=>typeof value==='string'&&/^[a-z0-9_]{1,64}$/.test(value)?value:'';
   return {uid:human?uid:'',name:cleanName(raw.name),human,
+    avatar:/^avatar_([1-9]|1[0-2])$/.test(raw.avatar||'')?raw.avatar:'avatar_1',
+    frame:cleanCosmetic(raw.frame),effect:cleanCosmetic(raw.effect),
     score:intIn(raw.score,0,-100000,100000)};
 }
 function normalizeHistory(raw){

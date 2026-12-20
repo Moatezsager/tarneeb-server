@@ -125,6 +125,8 @@ const namesOf=(h,roomId)=>JSON.parse(secretOf(h,roomId).state).names;
 
 test('win and loss entries: companions human+bot, gold with missions, rating, rank, pace, target',async()=>{
   const h=harness(['host','guest']);
+  Object.assign(h.db.store.get('users/host'),{avatar:'avatar_2',frame:'emerald',effect:'orbit'});
+  Object.assign(h.db.store.get('users/guest'),{avatar:'avatar_3',frame:'royal',effect:'comet'});
   const roomId=await startedRoom(h,['host','guest'],{pace:'fast',target:61});
   const names=namesOf(h,roomId),hostSeat=seatOf(h,roomId,'host'),guestSeat=seatOf(h,roomId,'guest');
   const botSeats=[0,1,2,3].filter(seat=>seat!==hostSeat&&seat!==guestSeat);
@@ -140,7 +142,7 @@ test('win and loss entries: companions human+bot, gold with missions, rating, ra
      ratingDelta:12,players:undefined});
   assert.equal(host[0].players.length,3,'the three companions only, never self');
   assert.deepEqual(host[0].players.find(p=>p.uid==='guest'),
-    {uid:'guest',name:'guest',human:true,score:40});
+    {uid:'guest',name:'guest',human:true,avatar:'avatar_3',frame:'royal',effect:'comet',score:40});
   const bots=host[0].players.filter(p=>!p.human);
   assert.equal(bots.length,2);
   for(const bot of bots){
@@ -153,7 +155,7 @@ test('win and loss entries: companions human+bot, gold with missions, rating, ra
     {at:NOON,won:false,left:false,score:40,rank:3,target:61,pace:'fast',gold:17,
      ratingDelta:-12,players:undefined});
   assert.deepEqual(guest[0].players.find(p=>p.uid==='host'),
-    {uid:'host',name:'host',human:true,score:64});
+    {uid:'host',name:'host',human:true,avatar:'avatar_2',frame:'emerald',effect:'orbit',score:64});
 
   const own=await h.call('host','ownProfile');
   assert.deepEqual(own.profile.history,host,'ownProfile carries the stored history');
@@ -190,11 +192,11 @@ test('leaver is recorded honestly: left, not won, no gold, rating still settles'
   assert.deepEqual([guest.left,guest.won,guest.score,guest.rank,guest.gold,guest.ratingDelta],
     [true,false,70,1,0,12]);
   assert.deepEqual(guest.players.find(p=>p.uid==='host'),
-    {uid:'host',name:'host',human:true,score:40});
+    {uid:'host',name:'host',human:true,avatar:'avatar_1',frame:'',effect:'',score:40});
   const [host]=economyOf(h,'host').history;
   assert.deepEqual([host.left,host.won,host.rank],[false,false,2]);
   assert.deepEqual(host.players.find(p=>p.uid==='guest'),
-    {uid:'guest',name:'guest',human:true,score:70},
+    {uid:'guest',name:'guest',human:true,avatar:'avatar_1',frame:'',effect:'',score:70},
     'the leaver stays a named human companion, not a bot');
   const own=await h.call('guest','ownProfile');
   assert.equal(own.profile.history[0].left,true,'leaver reads their own entry');
@@ -231,9 +233,9 @@ test('cap 20 newest first: settlement drops the oldest, normalize sorts and repa
      ratingDelta:1000,players:undefined});
   assert.equal(corrupt[0].players.length,3,'companions capped at three');
   assert.equal(Array.from(corrupt[0].players[0].name).length,64,'names truncated');
-  assert.deepEqual(corrupt[0].players[1],{uid:'',name:'لاعب',human:false,score:0},
+  assert.deepEqual(corrupt[0].players[1],{uid:'',name:'لاعب',human:false,avatar:'avatar_1',frame:'',effect:'',score:0},
     'invalid uid is not a human');
-  assert.deepEqual(corrupt[0].players[2],{uid:'',name:'سالم',human:false,score:3},
+  assert.deepEqual(corrupt[0].players[2],{uid:'',name:'سالم',human:false,avatar:'avatar_1',frame:'',effect:'',score:3},
     'a bot uid is stripped');
   assert.deepEqual(normalizeEconomy({history:'junk'}).history,[]);
   assert.deepEqual(normalizeEconomy({}).history,[],'legacy economy gains empty history');

@@ -113,6 +113,10 @@ function numbersIn(value,out=[]){
 
 test('batch13 social: incoming/outgoing requests and invites with badge counts',async()=>{
   const h=harness(['aaa','bbb','ccc','ddd']);
+  Object.assign(userOf(h,'aaa'),{frame:'emerald',effect:'orbit'});
+  Object.assign(userOf(h,'bbb'),{frame:'royal',effect:'comet'});
+  Object.assign(userOf(h,'ccc'),{frame:'lunar',effect:'aurora'});
+  Object.assign(userOf(h,'ddd'),{frame:'falcon',effect:'pulse'});
   befriend(h,'aaa','bbb');befriend(h,'aaa','ccc');
   await h.call('ddd','requestFriend',{toUid:'aaa'});          // incoming request
   await h.call('aaa','requestFriend',{toUid:'bbb'}).catch(()=>{}); // already friends: no doc
@@ -128,6 +132,10 @@ test('batch13 social: incoming/outgoing requests and invites with badge counts',
   const social=await h.call('aaa','social');
   assert.deepEqual(social.counts,{requestsIn:1,requestsOut:1,invitesIn:1,invitesOut:1,badge:2});
   assert.equal(social.requestsIn[0].fromUid,'ddd');
+  assert.deepEqual([social.requestsIn[0].fromFrame,social.requestsIn[0].fromEffect],['falcon','pulse']);
+  assert.deepEqual([social.requestsOut[0].toFrame,social.requestsOut[0].toEffect],['royal','comet']);
+  assert.deepEqual([social.invitesIn[0].fromFrame,social.invitesIn[0].fromEffect],['royal','comet']);
+  assert.deepEqual([social.invitesOut[0].toFrame,social.invitesOut[0].toEffect],['lunar','aurora']);
   assert.equal(social.requestsOut[0].toUid,'bbb');
   assert.equal(social.requestsOut[0].toName,'bbb');
   assert.equal(social.requestsOut[0].toAvatar,'avatar_1');

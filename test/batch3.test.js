@@ -124,13 +124,16 @@ test('block hides profile/search, stops requests and invites, bars the blocker r
   h.db.store.get('users/host').contacts=[{uid:'guest',name:'guest',avatar:'avatar_1',searchId:'LY-GUEST',country:'LY',createdAt:1}];
   h.db.store.get('users/guest').contacts=[{uid:'host',name:'host',avatar:'avatar_1',searchId:'LY-HOST',country:'LY',createdAt:1}];
   h.db.store.set('searchIds/LY-HOST',{uid:'host'});
+  Object.assign(h.db.store.get('users/guest'),{frame:'ruby',effect:'ember_ring'});
   assert.deepEqual(await h.call('host','block',{toUid:'guest'}),{status:'blocked'});
   assert.deepEqual(await h.call('host','block',{toUid:'guest'}),{status:'blocked'},'block is idempotent');
   await reject(h.call('host','block',{toUid:'host'}),'invalid-argument');
   // Friendship ended both ways; list visible to owner only.
   assert.equal(h.db.store.get('users/host').contacts.length,0);
   assert.equal(h.db.store.get('users/guest').contacts.length,0);
-  assert.deepEqual((await h.call('host','blockedList')).items.map(i=>i.uid),['guest']);
+  const blockedItems=(await h.call('host','blockedList')).items;
+  assert.deepEqual(blockedItems.map(i=>i.uid),['guest']);
+  assert.deepEqual([blockedItems[0].frame,blockedItems[0].effect],['ruby','ember_ring']);
   assert.deepEqual((await h.call('guest','blockedList')).items,[]);
   assert(!('blocked' in (await h.call('host','ownProfile')).profile));
   await reject(h.call('guest','publicProfile',{uid:'host'}),'permission-denied');
