@@ -146,14 +146,16 @@ test('economy normalization defaults, clamps and repairs corrupt values',()=>{
 test('progressView tiers, win rate and next-claim daily amount',()=>{
   const tier=(rating,ratedGames)=>progressView({rating,ratedGames},NOON).ratingTier;
   assert.equal(tier(1400,4),'غير مصنّف بعد');
-  assert.equal(tier(949,5),'برونزي');assert.equal(tier(950,5),'فضي');
-  assert.equal(tier(1049,5),'فضي');assert.equal(tier(1050,5),'ذهبي');
-  assert.equal(tier(1149,5),'ذهبي');assert.equal(tier(1150,5),'بلاتيني');
-  assert.equal(tier(1249,5),'بلاتيني');assert.equal(tier(1250,5),'ماسي');
+  assert.equal(tier(899,5),'ولد الطاولة');assert.equal(tier(900,5),'ضيف المجلس');
+  assert.equal(tier(999,5),'ضيف المجلس');assert.equal(tier(1000,5),'لاعب مجلس');
+  assert.equal(tier(1099,5),'لاعب مجلس');assert.equal(tier(1100,5),'صيّاد لمّات');
+  assert.equal(tier(1199,5),'صيّاد لمّات');assert.equal(tier(1200,5),'شيخ الطاولة');
+  assert.equal(tier(1299,5),'شيخ الطاولة');assert.equal(tier(1300,5),'سلطان الكوبي');
+  assert.equal(tier(1399,5),'سلطان الكوبي');assert.equal(tier(1400,5),'أسطورة طرنيب');
   const view=progressView({games:3,wins:1,rating:1012,ratedGames:1,winStreak:1,bestWinStreak:2,bestScore:61},NOON);
   assert.equal(view.winRate,0.3333);assert.equal(view.ratingTier,'غير مصنّف بعد');
   assert.deepEqual(view.daily,{available:true,streak:1,reward:10,day:'2026-12-17',resetsAt:Date.UTC(2026,11,17,22,0,0)});
-  assert.equal(view.missions.length,3);assert.equal(view.achievements.total,12);
+  assert.equal(view.missions.length,3);assert.equal(view.achievements.total,42);
   // Already claimed today: reward is tomorrow's amount, streak is current.
   const claimed=progressView({dailyDay:'2026-12-17',dailyStreak:3},NOON);
   assert.deepEqual(claimed.daily,{available:false,streak:3,reward:16,day:'2026-12-17',resetsAt:Date.UTC(2026,11,17,22,0,0)});
@@ -364,7 +366,7 @@ test('own/profile progress carries daily; publicProfile progress never does',asy
   const pub=await h.call('ana','publicProfile',{uid:'bob'});
   assert.equal(pub.profile.points,80);assert.equal(pub.profile.games,10);assert.equal(pub.profile.wins,6);
   assert.equal(pub.profile.progress.rating,1160);
-  assert.equal(pub.profile.progress.ratingTier,'بلاتيني');
+  assert.equal(pub.profile.progress.ratingTier,'صيّاد لمّات');
   assert.equal('daily' in pub.profile.progress,false,'daily streak is private');
   const selfPub=await h.call('bob','publicProfile',{uid:'bob'});
   assert.equal('daily' in selfPub.profile.progress,false);
@@ -378,7 +380,7 @@ test('leaderboard keeps points order and adds rating fields',async()=>{
   const board=await h.call('ana','leaderboard');
   assert.deepEqual(board.items.map(item=>item.uid),['bob','ana','cid'],'order stays by points');
   assert.deepEqual(board.items.map(item=>[item.rating,item.ratingTier,item.ratedGames]),
-    [[900,'برونزي',7],[1300,'ماسي',9],[1000,'غير مصنّف بعد',0]]);
+    [[900,'ضيف المجلس',7],[1300,'سلطان الكوبي',9],[1000,'غير مصنّف بعد',0]]);
 });
 
 // --- Daily claim ---

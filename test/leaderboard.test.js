@@ -42,7 +42,9 @@ test('leaderboard ranks complete profiles by experience and hides deleted or unf
   const board=await call(service,'leaderboard');
   assert.deepEqual(board.items.map(item=>item.uid),['u-top','u-mid','u-low']);
   assert.deepEqual(board.items[0],{uid:'u-top',name:'عمر',avatar:'avatar_1',country:'LY',frame:'royal',effect:'',table:'',
-    points:840,wins:12,games:20,rating:1000,ratingTier:'غير مصنّف بعد',ratedGames:0});
+    points:840,wins:12,games:20,rating:1000,ratingTier:'غير مصنّف بعد',ratedGames:0,
+    rank:{id:'unrated',name:'غير مصنّف بعد',at:0,suit:3,tier:0,rating:1000,ratedGames:0,nextName:'ولد الطاولة',nextAt:5,remaining:5,progress:0},
+    achievements:{unlocked:5,total:42}});
   assert.equal(board.updatedAt,now);
   assert.equal(fake.reads(),1);
 });

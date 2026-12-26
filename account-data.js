@@ -113,16 +113,33 @@ const libyaResetAt=(now=Date.now())=>Date.parse(`${libyaDay(now)}T00:00:00Z`)-2*
 // Reward for a claim that lands on the given streak day: 10,12,...,22.
 const dailyReward=streak=>10+Math.min(Math.max(streak,1)-1,6)*2;
 
-function ratingTier(economy){
+// Batch 40 ranks: short Libyan/Arabic table names beside Elo. Thresholds
+// only; no stored field, no economy change. Unrated stays explicit until
+// five rated human matches, exactly as before.
+const RANKS=[
+  {id:'unrated',name:'غير مصنّف بعد',at:0,suit:3},
+  {id:'table_kid',name:'ولد الطاولة',at:600,suit:3},
+  {id:'majlis_guest',name:'ضيف المجلس',at:900,suit:2},
+  {id:'majlis_player',name:'لاعب مجلس',at:1000,suit:2},
+  {id:'trick_hunter',name:'صيّاد لمّات',at:1100,suit:1},
+  {id:'table_sheikh',name:'شيخ الطاولة',at:1200,suit:1},
+  {id:'koubi_sultan',name:'سلطان الكوبي',at:1300,suit:0},
+  {id:'tarneeb_legend',name:'أسطورة طرنيب',at:1400,suit:0},
+];
+function rankView(economy){
   const e=normalizeEconomy(economy);
-  if(e.ratedGames<5)return 'غير مصنّف بعد';
-  if(e.rating<950)return 'برونزي';
-  if(e.rating<1050)return 'فضي';
-  if(e.rating<1150)return 'ذهبي';
-  if(e.rating<1250)return 'بلاتيني';
-  return 'ماسي';
+  if(e.ratedGames<5)return {...RANKS[0],tier:0,rating:e.rating,ratedGames:e.ratedGames,
+    nextName:RANKS[1].name,nextAt:5,remaining:5-e.ratedGames,progress:e.ratedGames/5};
+  let tier=1;
+  RANKS.forEach((rank,i)=>{if(i>0&&e.rating>=rank.at)tier=i;});
+  const current=RANKS[tier],next=RANKS[tier+1]||null;
+  const span=next?next.at-current.at:1;
+  return {...current,tier,rating:e.rating,ratedGames:e.ratedGames,
+    nextName:next?next.name:'',nextAt:next?next.at:0,
+    remaining:next?Math.max(0,next.at-e.rating):0,
+    progress:next?Math.min(1,Math.max(0,(e.rating-current.at)/span)):1};
 }
-
+function ratingTier(economy){return rankView(economy).name;}
 
 // Batch 12: three daily missions (Libya day, auto-paid once at match
 // settlement, seated players only so join-and-leave farms nothing) and
@@ -142,24 +159,75 @@ const MISSIONS=[
   {id:'human',field:'missionHuman',title:'رفقة الطاولة',desc:'العب مباراة مع لاعب بشري آخر',target:1,reward:8,target2:2,reward2:5},
 ];
 const MISSION_BONUS=4;
-const ACHIEVEMENTS=[
-  {id:'first_table',title:'أول طاولة',desc:'العب أول مباراة كاملة',metric:e=>e.games,target:1},
-  {id:'first_win',title:'أول فوز',desc:'اربح أول مباراة',metric:e=>e.wins,target:1},
-  {id:'ten_wins',title:'عشرة انتصارات',desc:'اربح 10 مباريات',metric:e=>e.wins,target:10},
-  {id:'fifty_games',title:'خمسون طاولة',desc:'العب 50 مباراة كاملة',metric:e=>e.games,target:50},
-  {id:'streak5',title:'سلسلة الخمسة',desc:'اربح 5 مباريات متتالية',metric:e=>e.bestWinStreak,target:5},
-  {id:'flawless',title:'فوز نظيف',desc:'اربح مباراة وكن الأعلى في كل جولاتها',metric:e=>e.flawlessWins,target:1},
-  {id:'round_hunter',title:'صيّاد الجولات',desc:'كن الأعلى في 50 جولة',metric:e=>e.roundsWon,target:50},
-  {id:'human10',title:'رفيق الطاولات',desc:'العب 10 مباريات مع بشر',metric:e=>e.humanGames,target:10},
-  {id:'friend1',title:'مع الرفقة',desc:'العب مباراة مع صديق',metric:e=>e.friendGames,target:1},
-  {id:'sharp61',title:'نتيجة الحسم',desc:'حقق نتيجة 61 أو أكثر',metric:e=>e.bestScore,target:61},
-  {id:'gold_tier',title:'الذهبي الحقيقي',desc:'صل بتصنيفك إلى 1150 في مباريات بشرية',metric:e=>e.ratedGames>=5?e.rating:0,target:1150},
-  {id:'daily7',title:'حضور أسبوع',desc:'استلم مكافأة اليوم 7 أيام متتالية',metric:e=>e.bestDailyStreak,target:7},
+// Batch 40: 11 families, 41 tier badges, all derived from counters that
+// already live in the economy document. No new field, read, write, gold or
+// reward; veterans backfill instantly and only a tier crossed during the
+// settled match is announced.
+const ACHIEVEMENT_FAMILIES=[
+  {id:'games',title:'طاولات',desc:'أكمل مباريات',suit:3,metric:e=>e.games,tiers:[
+    ['first_table',1,'أول طاولة'],['games10',10,'10 طاولات'],['fifty_games',50,'50 طاولة'],['games100',100,'100 طاولة'],['games250',250,'250 طاولة']]},
+  {id:'wins',title:'انتصارات',desc:'اربح مباريات',suit:0,metric:e=>e.wins,tiers:[
+    ['first_win',1,'أول فوز'],['ten_wins',10,'10 انتصارات'],['wins25',25,'25 فوزاً'],['wins50',50,'50 فوزاً'],['wins100',100,'100 فوز']]},
+  {id:'streak',title:'سلسلة فوز',desc:'اربح متتالية',suit:0,metric:e=>e.bestWinStreak,tiers:[
+    ['streak3',3,'سلسلة 3'],['streak5',5,'سلسلة 5'],['streak8',8,'سلسلة 8'],['streak12',12,'سلسلة 12']]},
+  {id:'rounds',title:'جولات',desc:'كن الأعلى',suit:1,metric:e=>e.roundsWon,tiers:[
+    ['rounds10',10,'10 جولات'],['round_hunter',50,'صيّاد الجولات'],['rounds150',150,'150 جولة'],['rounds400',400,'400 جولة']]},
+  {id:'flawless',title:'فوز نظيف',desc:'الأعلى كل جولة',suit:0,metric:e=>e.flawlessWins,tiers:[
+    ['flawless',1,'فوز نظيف'],['flawless3',3,'نظيف ×3'],['flawless10',10,'نظيف ×10']]},
+  {id:'human',title:'رفقة بشر',desc:'العب مع بشر',suit:2,metric:e=>e.humanGames,tiers:[
+    ['human1',1,'أول رفقة'],['human10',10,'رفيق الطاولات'],['human25',25,'25 رفقة'],['human50',50,'50 رفقة']]},
+  {id:'friend',title:'مع الرفقة',desc:'العب مع صديق',suit:2,metric:e=>e.friendGames,tiers:[
+    ['friend1',1,'مباراة صديق'],['friend10',10,'10 مع صديق'],['friend25',25,'25 مع صديق']]},
+  {id:'score',title:'نتيجة كبرى',desc:'حقق نتيجة عالية',suit:0,metric:e=>e.bestScore,tiers:[
+    ['sharp61',61,'حسم 61'],['score75',75,'نتيجة 75'],['score90',90,'نتيجة 90']]},
+  {id:'rating',title:'تصنيف',desc:'مباريات بشرية',suit:0,metric:e=>e.ratedGames>=5?e.rating:0,tiers:[
+    ['rating1050',1050,'تصنيف 1050'],['gold_tier',1150,'تصنيف 1150'],['rating1250',1250,'تصنيف 1250'],['rating1350',1350,'تصنيف 1350']]},
+  {id:'daily',title:'حضور',desc:'هدية أيام متتالية',suit:2,metric:e=>e.bestDailyStreak,tiers:[
+    ['daily3',3,'حضور 3 أيام'],['daily7',7,'حضور 7 أيام'],['daily14',14,'حضور 14 يوماً'],['daily30',30,'حضور 30 يوماً']]},
+  {id:'points',title:'خبرة',desc:'اجمع نقاط خبرة',suit:3,metric:e=>e.points,tiers:[
+    ['points500',500,'خبرة 500'],['points2000',2000,'خبرة 2000'],['points5000',5000,'خبرة 5000']]},
 ];
+const ACHIEVEMENTS=ACHIEVEMENT_FAMILIES.flatMap(family=>family.tiers.map(([id,target,title],i)=>({
+  id,title,desc:family.desc,family:family.id,familyTitle:family.title,suit:family.suit,
+  tier:i+1,tiers:family.tiers.length,target,metric:family.metric})));
+// The stored 12-bit mask keeps its batch-12 meaning for old documents and
+// clients; batch-40 tiers themselves are derived and never stored.
+const LEGACY_ACHIEVEMENT_IDS=['first_table','first_win','ten_wins','fifty_games','streak5','flawless','round_hunter','human10','friend1','sharp61','gold_tier','daily7'];
+function achievementDone(economy,achievement){
+  const e=normalizeEconomy(economy);
+  if(achievement.metric(e)>=achievement.target)return true;
+  const legacy=LEGACY_ACHIEVEMENT_IDS.indexOf(achievement.id);
+  return legacy>=0&&Boolean(e.achMask&(1<<legacy));
+}
 function achievementMask(economy){
   const e=normalizeEconomy(economy);let mask=e.achMask;
-  ACHIEVEMENTS.forEach((a,i)=>{if(a.metric(e)>=a.target)mask|=1<<i;});
+  LEGACY_ACHIEVEMENT_IDS.forEach((id,i)=>{
+    const achievement=ACHIEVEMENTS.find(a=>a.id===id);
+    if(achievement&&achievement.metric(e)>=achievement.target)mask|=1<<i;
+  });
   return mask;
+}
+function achievementsView(economy){
+  const e=normalizeEconomy(economy);
+  const items=ACHIEVEMENTS.map(a=>({id:a.id,title:a.title,desc:a.desc,family:a.family,
+    familyTitle:a.familyTitle,suit:a.suit,tier:a.tier,tiers:a.tiers,
+    progress:Math.min(a.metric(e),a.target),target:a.target,done:achievementDone(e,a)}));
+  const families=ACHIEVEMENT_FAMILIES.map(family=>{
+    const value=family.metric(e);
+    const tiers=family.tiers.map(([id,target,title],i)=>({id,target,title,tier:i+1,
+      done:achievementDone(e,ACHIEVEMENTS.find(a=>a.id===id))}));
+    const done=tiers.filter(t=>t.done).length;
+    const next=tiers.find(t=>!t.done)||null;
+    const previous=done?tiers[done-1].target:0;
+    return {id:family.id,title:family.title,desc:family.desc,suit:family.suit,value,
+      unlocked:done,total:tiers.length,tiers,
+      next:next?{...next,progress:Math.min(value,next.target),remaining:Math.max(0,next.target-value),
+        ratio:next.target>previous?Math.min(1,Math.max(0,(value-previous)/(next.target-previous))):1}:null};
+  });
+  const next=families.filter(f=>f.next).sort((a,b)=>
+    b.next.ratio-a.next.ratio||a.next.remaining-b.next.remaining)[0];
+  return {unlocked:items.filter(x=>x.done).length,total:items.length,items,families,
+    next:next?{family:next.id,familyTitle:next.title,suit:next.suit,...next.next}:null};
 }
 function missionsView(economy,now=Date.now()){
   const e=normalizeEconomy(economy),day=libyaDay(now),fresh=e.missionDay===day;
@@ -175,18 +243,12 @@ function missionsView(economy,now=Date.now()){
       level:count>=m.target2?3:count>=m.target?2:1};
   });
 }
-function achievementsView(economy){
-  const e=normalizeEconomy(economy),mask=achievementMask(e);
-  const items=ACHIEVEMENTS.map((a,i)=>({id:a.id,title:a.title,desc:a.desc,
-    progress:Math.min(a.metric(e),a.target),target:a.target,done:Boolean(mask&(1<<i))}));
-  return {unlocked:items.filter(x=>x.done).length,total:items.length,items};
-}
-// Applies one settled match to missions/achievements. Caller has already
-// updated games/wins/streak/bestScore/rating and captured beforeMask from
-// the pre-match economy, so backfilled veterans are not re-announced.
+// Applies one settled match to missions/achievements. Caller captures a
+// pre-match economy snapshot before updating stats, so backfilled veterans
+// are not re-announced and only tiers crossed in this match are.
 // ctx: {seated,won,roundsWon,flawless,human,friend,day}. Leavers earn no
 // mission or counter credit. Returns what the victory screen announces.
-function applyMatchProgress(e,ctx,beforeMask){
+function applyMatchProgress(e,ctx,before){
   const completed=[];let missionGold=0;
   if(ctx.seated){
     if(e.missionDay!==ctx.day){
@@ -215,8 +277,11 @@ function applyMatchProgress(e,ctx,beforeMask){
     if(ctx.friend)e.friendGames+=1;
   }
   e.achMask=achievementMask(e);
-  const unlocked=ACHIEVEMENTS.filter((a,i)=>(e.achMask&(1<<i))&&!(beforeMask&(1<<i)))
-    .map(a=>({id:a.id,title:a.title}));
+  const beforeEconomy=before&&typeof before==='object'?before:null;
+  const unlocked=ACHIEVEMENTS.filter(a=>achievementDone(e,a)&&
+    !(beforeEconomy?achievementDone(beforeEconomy,a):
+      LEGACY_ACHIEVEMENT_IDS.includes(a.id)&&Boolean((before||0)&(1<<LEGACY_ACHIEVEMENT_IDS.indexOf(a.id)))))
+    .map(a=>({id:a.id,title:a.title,family:a.family,tier:a.tier,suit:a.suit}));
   return {missionGold,completed,unlocked};
 }
 
@@ -227,12 +292,13 @@ function applyMatchProgress(e,ctx,beforeMask){
 // already claimed, the current streak.
 function progressView(account,now=Date.now()){
   const e=normalizeEconomy(account?.value??account);
+  const achievements=achievementsView(e),rank=rankView(e);
   const day=libyaDay(now),claimed=e.dailyDay>=day&&e.dailyDay!=='';
   const nextStreak=claimed||e.dailyDay===previousDay(day)?e.dailyStreak+1:1;
   return {
     games:e.games,wins:e.wins,
     winRate:e.games?Math.round(Math.min(1,e.wins/e.games)*10000)/10000:0,
-    rating:e.rating,ratingTier:ratingTier(e),ratedGames:e.ratedGames,
+    rating:e.rating,ratingTier:rank.name,rank,ratedGames:e.ratedGames,
     winStreak:e.winStreak,bestWinStreak:e.bestWinStreak,bestScore:e.bestScore,
     daily:{available:!claimed,streak:claimed?e.dailyStreak:nextStreak,reward:dailyReward(nextStreak),day,
       resetsAt:libyaResetAt(now)},
@@ -241,7 +307,8 @@ function progressView(account,now=Date.now()){
       done:e.missionDay===day&&(e.missionPaidMask&7)===7,
       paid:e.missionDay===day&&Boolean(e.missionPaidMask&64)},
     resetsAt:libyaResetAt(now),
-    achievements:achievementsView(e),
+    achievements,
+    next:{achievement:achievements.next,rank},
   };
 }
 
@@ -287,4 +354,4 @@ async function hasFriend(tx, db, uid, user, other) {
 
 module.exports = {economy, saveEconomy, contacts, saveContacts, hasFriend, MAX_CONTACTS,
   normalizeEconomy, progressView, historyView, HISTORY_MAX, ratingTier, libyaDay, previousDay, libyaResetAt, dailyReward,
-  MISSIONS, MISSION_BONUS, ACHIEVEMENTS, achievementMask, missionsView, achievementsView, applyMatchProgress};
+  MISSIONS, MISSION_BONUS, ACHIEVEMENTS, ACHIEVEMENT_FAMILIES, RANKS, rankView, achievementMask, missionsView, achievementsView, applyMatchProgress};

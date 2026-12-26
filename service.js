@@ -7,7 +7,7 @@ const {AppError:HttpsError} = require('./errors');
 const engine = require('./engine');
 const {completeProfile,validateProfileEdit}=require('./profile');
 const {removeMember,removeRoom}=require('./room-lifecycle');
-const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS,progressView,historyView,HISTORY_MAX,ratingTier,libyaDay,previousDay,dailyReward,achievementMask,applyMatchProgress}=require('./account-data');
+const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS,progressView,historyView,HISTORY_MAX,ratingTier,rankView,libyaDay,previousDay,dailyReward,achievementMask,applyMatchProgress}=require('./account-data');
 const {queueDeletion}=require('./account-deletion');
 const {maskProfanity,containsProfanity}=require('./profanity');
 const {createQuota,wrapDb}=require('./quota');
@@ -627,7 +627,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       const progressionByUid={};
       for(let i=0;i<eligible.length;i++){
         const {p,doc,account}=eligible[i],e=account.value,current=seated.get(p.uid);
-        const beforeMask=achievementMask(e);
+        const beforeEconomy={...e};
         // Leaving mid-match counts as a loss for wins/streak even if the
         // abandoned seat goes on to win; rating still follows the final
         // placement. Seated players keep the exact old points/gold rules.
@@ -662,8 +662,8 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
         const contacts=Array.isArray(doc.data().contacts)?doc.data().contacts:[];
         const friend=eligible.some((x,j)=>j!==i&&contacts.some(c=>c?.uid===x.p.uid));
         const batch12=applyMatchProgress(e,{seated:!!current,won,roundsWon:roundWins[p.index],
-          flawless:p.index===flawlessSeat,human:eligible.length>=2,friend,day},beforeMask);
-        progressionByUid[p.uid]={xp,gold,ratingDelta,rating:e.rating,ratingTier:ratingTier(e),
+          flawless:p.index===flawlessSeat,human:eligible.length>=2,friend,day},beforeEconomy);
+        progressionByUid[p.uid]={xp,gold,ratingDelta,rating:e.rating,ratingTier:ratingTier(e),rank:rankView(e),
           winStreak:e.winStreak,bestScore:e.bestScore,rated,
           missionGold:batch12.missionGold,missionsCompleted:batch12.completed,
           achievementsUnlocked:batch12.unlocked};
@@ -1889,7 +1889,8 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
         .map(({uid,p})=>{const progress=progressView(p.economy,now);
           return {uid,name:p.name,avatar:p.avatar,country:p.country||'',...cosmetics(p),
           points:Math.max(0,Number(p.economy.points)||0),wins:progress.wins,games:progress.games,
-          rating:progress.rating,ratingTier:progress.ratingTier,ratedGames:progress.ratedGames};});
+          rating:progress.rating,ratingTier:progress.ratingTier,rank:progress.rank,ratedGames:progress.ratedGames,
+          achievements:{unlocked:progress.achievements.unlocked,total:progress.achievements.total}};});
       leaderboardCache={until:now+60000,items,updatedAt:now};
       return {items,updatedAt:now};
     }

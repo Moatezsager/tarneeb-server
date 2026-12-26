@@ -200,7 +200,7 @@ test('human and friend missions/counters; public profile hides missions, shows a
 test('veteran backfill: existing stats unlock achievements silently, no re-announce at settlement',async()=>{
   const view=progressView({games:60,wins:12,bestWinStreak:5,bestScore:64},NOON);
   assert.deepEqual(view.achievements.items.filter(a=>a.done).map(a=>a.id),
-    ['first_table','first_win','ten_wins','fifty_games','streak5','sharp61']);
+    ['first_table','games10','fifty_games','first_win','ten_wins','streak3','streak5','sharp61']);
   const h=harness(['host']);
   setEconomy(h,'host',{games:60,wins:12,bestWinStreak:5,bestScore:64});
   const roomId=await startedRoom(h,['host']);
