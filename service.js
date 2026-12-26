@@ -1881,11 +1881,34 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
     if(op==='leaderboard'){
       keys(d,[]);
       if(leaderboardCache&&now<leaderboardCache.until)return {items:leaderboardCache.items,updatedAt:leaderboardCache.updatedAt};
-      // Single-field index on economy.points is automatic; 40 docs leave room for
-      // filtered rows without needing a composite index.
-      const board=await db.collection('users').orderBy('economy.points','desc').limit(40).get();
-      const items=board.docs.map(doc=>({uid:doc.id,p:doc.data()||{}}))
-        .filter(({p})=>!p.deleting&&p.economy&&completeProfile(p)).slice(0,20)
+      // Correct ranking (batch 44): rated players (>=5 human rated games)
+      // first by Elo, then unrated by qualification progress. Two
+      // single-field queries (automatic indexes, no composite index for
+      // Moatez to create) merged and sorted here; the shared 60s cache
+      // keeps the extra reads bounded on Spark.
+      const [byRating,byProgress]=await Promise.all([
+        db.collection('users').orderBy('economy.rating','desc').limit(40).get(),
+        db.collection('users').orderBy('economy.ratedGames','desc').limit(40).get()]);
+      const merged=new Map();
+      for(const doc of [...byRating.docs,...byProgress.docs])
+        if(!merged.has(doc.id))merged.set(doc.id,{uid:doc.id,p:doc.data()||{}});
+      const num=(p,k,d=0)=>{const v=Number(p.economy?.[k]);return Number.isFinite(v)?v:d;};
+      const items=[...merged.values()]
+        .filter(({p})=>!p.deleting&&p.economy&&completeProfile(p))
+        .sort((a,b)=>{
+          const ra=num(a.p,'ratedGames')>=5,rb=num(b.p,'ratedGames')>=5;
+          if(ra!==rb)return ra?-1:1;
+          if(ra){ // Elo, then wins, then rated games, then XP, then uid
+            return num(b.p,'rating',1000)-num(a.p,'rating',1000)
+              ||num(b.p,'wins')-num(a.p,'wins')
+              ||num(b.p,'ratedGames')-num(a.p,'ratedGames')
+              ||num(b.p,'points')-num(a.p,'points')
+              ||a.uid.localeCompare(b.uid);}
+          // Unrated: qualification progress, then XP, then uid.
+          return num(b.p,'ratedGames')-num(a.p,'ratedGames')
+            ||num(b.p,'points')-num(a.p,'points')
+            ||a.uid.localeCompare(b.uid);})
+        .slice(0,20)
         .map(({uid,p})=>{const progress=progressView(p.economy,now);
           return {uid,name:p.name,avatar:p.avatar,country:p.country||'',...cosmetics(p),
           points:Math.max(0,Number(p.economy.points)||0),wins:progress.wins,games:progress.games,

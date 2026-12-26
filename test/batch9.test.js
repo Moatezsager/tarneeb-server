@@ -372,15 +372,15 @@ test('own/profile progress carries daily; publicProfile progress never does',asy
   assert.equal('daily' in selfPub.profile.progress,false);
 });
 
-test('leaderboard keeps points order and adds rating fields',async()=>{
+test('leaderboard orders rated by Elo, unrated last (batch 44)',async()=>{
   const h=harness(['ana','bob','cid']);
   setEconomy(h,'ana',{points:50,wins:2,games:4,rating:1300,ratedGames:9});
   setEconomy(h,'bob',{points:90,wins:5,games:8,rating:900,ratedGames:7});
   setEconomy(h,'cid',{points:10,wins:0,games:1});
   const board=await h.call('ana','leaderboard');
-  assert.deepEqual(board.items.map(item=>item.uid),['bob','ana','cid'],'order stays by points');
+  assert.deepEqual(board.items.map(item=>item.uid),['ana','bob','cid'],'rated by Elo first');
   assert.deepEqual(board.items.map(item=>[item.rating,item.ratingTier,item.ratedGames]),
-    [[900,'ضيف المجلس',7],[1300,'سلطان الكوبي',9],[1000,'غير مصنّف بعد',0]]);
+    [[1300,'سلطان الكوبي',9],[900,'ضيف المجلس',7],[1000,'غير مصنّف بعد',0]]);
 });
 
 // --- Daily claim ---
