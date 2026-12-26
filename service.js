@@ -11,6 +11,7 @@ const {economy,saveEconomy,contacts,saveContacts,hasFriend,MAX_CONTACTS,progress
 const {queueDeletion}=require('./account-deletion');
 const {maskProfanity,containsProfanity}=require('./profanity');
 const {createQuota,wrapDb}=require('./quota');
+const {createPushSender,validateSubscription}=require('./push');
 const VERSION=3, HOUR=3600000, REMATCH_MS=120000, QUICK_START_MS=12000;
 // Batch 10 (free-plan quota): a playing room lives in process memory and
 // Firestore is only a checkpoint store. A checkpoint lands at every round
@@ -314,6 +315,9 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
   const quota=options.quota||createQuota({clock,limits:options.quotaLimits});
   const db=wrapDb(rawDb,quota);
   void quota.attach(db);
+  // Batch 39 direct Web Push: invites and friend requests only, disabled
+  // until VAPID env keys exist on Render. Tests inject a fake sender.
+  const push=options.pushSender||createPushSender({db,clock,env:options.pushEnv});
   // shortcut: single-instance memory limits reset on restart; share counters before scaling out.
   const rateLimits=new Map();
   // shortcut: five-second snapshots bound cross-instance staleness; use shared invalidation before scaling out.
@@ -938,7 +942,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       if(pendingRequest(reverse,now))fail('already-exists','لديك طلب وارد من هذا اللاعب؛ اقبله من الطلبات');if(pendingRequest(req,now))return {status:'pending'};
       if(req.exists&&now-req.data().createdAt.toMillis()<60000)fail('resource-exhausted','انتظر قليلًا قبل إعادة إرسال الطلب');
       tx.set(ref(`friendRequests/${reqId}`),{fromUid:uid,toUid:d.toUid,fromName:me.name,fromAvatar:me.avatar,fromSearchId:me.searchId,fromCountry:me.country,fromFrame:cosmetics(me).frame,fromEffect:cosmetics(me).effect,toName:to.name,toAvatar:to.avatar,toCountry:to.country,toFrame:cosmetics(to).frame,toEffect:cosmetics(to).effect,status:'pending',createdAt:stamp(now),expiresAt:stamp(now+7*24*HOUR)});
-      notify(d.toUid,{kind:'requests',name:me.name});return {status:'pending'};
+      notify(d.toUid,{kind:'requests',name:me.name},{push:true});return {status:'pending'};
     }
     if(op==='answerFriend'){
       keys(d,['requestId','accept','fromUid']);const reqId=id(d.requestId)?d.requestId:(id(d.fromUid)?hash(`${d.fromUid}:${uid}`):null);if(!reqId||typeof d.accept!=='boolean')fail('invalid-argument','طلب غير صالح');const r=await tx.get(ref(`friendRequests/${reqId}`)),q=r.data();
@@ -1007,6 +1011,33 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       }else tx.delete(ref(`users/${d.toUid}/friends/${uid}`));
       if(!Array.isArray(me.contacts))tx.delete(ref(`users/${uid}/friends/${d.toUid}`));
       return {status:'blocked'};
+    }
+    if(op==='pushStatus'){
+      keys(d,[]);return {enabled:push.enabled,publicKey:push.publicKey};
+    }
+    if(op==='pushSubscribe'||op==='pushUnsubscribe'){
+      if(!push.enabled)fail('failed-precondition','إشعارات الدعوات غير مفعّلة من الخادم بعد');
+      const refSubs=ref(`pushSubscriptions/${uid}`);
+      if(op==='pushUnsubscribe'){
+        keys(d,['endpoint']);if(typeof d.endpoint!=='string'||d.endpoint.length>2048)fail('invalid-argument','اشتراك غير صالح');
+        const doc=await tx.get(refSubs);
+        const kept=(doc.data()?.subs||[]).filter(sub=>sub.endpoint!==d.endpoint);
+        if(doc.exists&&kept.length!==(doc.data()?.subs||[]).length){
+          if(kept.length)tx.update(refSubs,{subs:kept,updatedAt:stamp(now)});else tx.delete(refSubs);
+        }
+        return {status:'unsubscribed'};
+      }
+      keys(d,['subscription','oldEndpoint']);
+      const sub=validateSubscription(d.subscription);
+      if(!sub)fail('invalid-argument','اشتراك إشعارات غير صالح');
+      if(d.oldEndpoint!==undefined&&(typeof d.oldEndpoint!=='string'||d.oldEndpoint.length>2048))fail('invalid-argument','اشتراك غير صالح');
+      const me=await profile(tx,uid);
+      if(me.deleting)fail('permission-denied','الحساب قيد الحذف');
+      const doc=await tx.get(refSubs);
+      const kept=(doc.data()?.subs||[]).map(validateSubscription).filter(Boolean)
+        .filter(old=>old.endpoint!==sub.endpoint&&old.endpoint!==d.oldEndpoint);
+      tx.set(refSubs,{subs:[sub,...kept].slice(0,3),updatedAt:stamp(now)});
+      return {status:'subscribed'};
     }
     if(op==='report'){
       // Player report for admin review only: the reported player is never
@@ -1154,7 +1185,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
       const existing=await tx.get(ref(`roomInvites/${inviteId}`));
       if(existing.data()?.status==='pending'&&existing.data().expiresAt?.toMillis()>now)return {status:'pending'};
       tx.set(existing.ref,{fromUid:uid,toUid:d.toUid,fromName:me.name,fromAvatar:me.avatar,fromFrame:cosmetics(me).frame,fromEffect:cosmetics(me).effect,toName:to.name,toAvatar:to.avatar,toFrame:cosmetics(to).frame,toEffect:cosmetics(to).effect,roomId:d.roomId,roomCode:r.code,status:'pending',createdAt:stamp(now),expiresAt:stamp(now+10*60000)});
-      notify(d.toUid,{kind:'invites',name:me.name});return {status:'pending'};
+      notify(d.toUid,{kind:'invites',name:me.name},{push:true});return {status:'pending'};
     }
     if(op==='cancelInvite'){
       // Withdraw a sent room invite; idempotent like cancelFriend, so a
@@ -1443,7 +1474,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
     }
     fail('invalid-argument','عملية غير معروفة');
   }
-  const readOps=new Set(['poll','search','friends','requests','invites','social','spectate','spectateRooms','spectateLeave','listRooms','activeRoom','presence','ownProfile','publicProfile','store','leaderboard','blockedList']);
+  const readOps=new Set(['poll','search','friends','requests','invites','social','spectate','spectateRooms','spectateLeave','listRooms','activeRoom','presence','ownProfile','publicProfile','store','leaderboard','blockedList','pushStatus']);
   // Mutations that are safe to repeat without an idempotency receipt, so a
   // client retry after a lost response cannot double-apply them:
   // move is guarded by expectedRevision (a retry fails precondition and the
@@ -1452,7 +1483,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
   // rejoin, and cancel/removeFriend delete already-deleted relations.
   // Economy, gold, purchases, room creation, chat and admin-adjacent
   // operations keep their receipts.
-  const receiptlessOps=new Set(['move','fillBots','readyRound','nextRound','leave','joinRoom','cancelFriend','cancelInvite','removeFriend','quickMatch','sticker','react']);
+  const receiptlessOps=new Set(['move','fillBots','readyRound','nextRound','leave','joinRoom','cancelFriend','cancelInvite','removeFriend','quickMatch','sticker','react','pushSubscribe','pushUnsubscribe']);
   // Batch 13 spectating. Read-only and seatless: the spectator never
   // advances the game, chats, votes or writes anything; member polls
   // remain the only clock. Admission checks blocks in both directions
@@ -1901,7 +1932,7 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
         const deletion=await tx.get(ref(`accountDeletions/${uid}`));
         if(deletion.exists)fail('permission-denied','الحساب قيد الحذف');
       }
-      const result=await operate(tx,uid,op,d,clock(),undefined,(recipient,event)=>events.push([recipient,event]),prepared);
+      const result=await operate(tx,uid,op,d,clock(),undefined,(recipient,event,opts)=>events.push([recipient,event,opts]),prepared);
       if(receipt)tx.create(receipt,{uid,fingerprint,result:JSON.stringify(result),expiresAt:stamp(now+24*HOUR)});
       return result;
     });}catch(error){
@@ -1912,6 +1943,12 @@ function createService(rawDb, clock=Date.now, notifications, options={}){
     if(mutation||op==='poll')pollCache.delete(result?.room?._id??d.roomId);
     if(op==='equipItem')pollCache.clear();
     for(const [recipient,event] of events)notifications?.publish(recipient,event);
+    // Push after the transaction commits, never failing the operation:
+    // block checks already ran inside it, so a blocked sender creates no
+    // invite/request and therefore no push. Chat mute is client-local and
+    // does not govern invites; the recipient's own push toggle does.
+    for(const [recipient,event,opts] of events)
+      if(opts?.push)await push.notify(recipient,event.kind).catch(()=>{});
     return result;
   }
   execute.invalidateRoom=roomId=>{

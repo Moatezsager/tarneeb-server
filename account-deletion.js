@@ -12,6 +12,7 @@ async function queueDeletion(db, uid, actor) {
     if (existing.exists) return {state:existing.data().state};
     const createdAt = Timestamp.now();
     if (user.exists) tx.update(profile, {deleting:true});
+    tx.delete(db.doc(`pushSubscriptions/${uid}`));
     tx.create(job, {state:'pending', auditId:audit.id, createdAt, nextAttemptAt:createdAt});
     tx.create(audit, {actor, action:'deleteUser', target:uid, state:'pending', createdAt});
     return {state:'pending'};
@@ -107,7 +108,7 @@ async function processDeletion(db, auth, job, invalidateRoom) {
 
   const finishedAt = Timestamp.now();
   const batch = db.batch();
-  for (const collection of ['wallets','rankedStats','activeRooms','reportLimits']) batch.delete(db.doc(`${collection}/${uid}`));
+  for (const collection of ['wallets','rankedStats','activeRooms','reportLimits','pushSubscriptions']) batch.delete(db.doc(`${collection}/${uid}`));
   batch.set(job, {state:'completed', finishedAt, expiresAt:Timestamp.fromMillis(finishedAt.toMillis()+86400000)});
   batch.update(db.doc(`adminAudit/${current.data().auditId}`),{state:'completed',finishedAt});
   await batch.commit();
